@@ -30,6 +30,7 @@ ENV_VARS_TO_CLEAR = (
     "ADT_BASE_URL",
     "ADT_SCENARIOS_DIR",
     "ADT_DEMO_PORT",
+    "ADT_SLOW_SECONDS",
 )
 
 

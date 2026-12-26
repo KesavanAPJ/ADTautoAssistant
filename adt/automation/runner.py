@@ -8,6 +8,7 @@ JSON API. It never decides clinical rules: the Flask store is the source of trut
 from __future__ import annotations
 
 import re
+import time
 from dataclasses import asdict, dataclass, field
 from typing import Any, Mapping
 
@@ -102,11 +103,13 @@ class AdtRunner:
         llm: GeminiClient | None = None,
         *,
         timeout_ms: int = 8000,
+        delay_ms: int = 0,
     ) -> None:
         self.page = page
         self.base_url = base_url.rstrip("/")
         self.llm = llm
-        self.driver = ResilientDriver(page, llm=llm, timeout_ms=timeout_ms)
+        self.delay_ms = max(0, int(delay_ms))
+        self.driver = ResilientDriver(page, llm=llm, timeout_ms=timeout_ms, delay_ms=self.delay_ms)
         self.timeout_ms = timeout_ms
         self.steps: list[dict[str, Any]] = []
         self.drafts: list[dict[str, str]] = []
@@ -508,19 +511,28 @@ class AdtRunner:
         return record
 
     # ------------------------------------------------------------- orchestration
+    def _stage_pause(self) -> None:
+        """Optional pause before the next stage (0 by default; used for headed demos)."""
+        if self.delay_ms > 0:
+            time.sleep(self.delay_ms / 1000.0)
+
     def _run_full_cycle(self, scenario: Scenario, through: str) -> str:
         limit = STAGES.index(through)
         record = self.admit(scenario)
         reg = str(record["registration_number"])
         if limit >= STAGES.index("assess"):
+            self._stage_pause()
             self.record_assessment(reg, scenario.assessment or {})
         if limit >= STAGES.index("care"):
+            self._stage_pause()
             for care_round in scenario.care or []:
                 self.record_care(reg, care_round)
         if limit >= STAGES.index("transfer"):
+            self._stage_pause()
             if scenario.transfer:
                 self.transfer(reg, scenario.transfer)
         if limit >= STAGES.index("discharge"):
+            self._stage_pause()
             self.discharge(reg, scenario.discharge or {})
         return reg
 

@@ -38,6 +38,7 @@ def clean_env(monkeypatch):
         "ADT_BASE_URL",
         "ADT_SCENARIOS_DIR",
         "ADT_DEMO_PORT",
+        "ADT_SLOW_SECONDS",
     ):
         monkeypatch.delenv(name, raising=False)
     return monkeypatch
@@ -625,3 +626,80 @@ def test_running_server_dataclass_defaults():
     assert running.server is None
     assert running.thread is None
     running.close()
+
+
+# --------------------------------------------------------------- pacing (--slow)
+
+
+def test_parser_slow_defaults_to_none_and_accepts_seconds():
+    assert parse("demo").slow is None
+    assert parse("run", "--slow", "0.5").slow == 0.5
+    assert parse("ask", "assess Priya Sharma", "--slow", "0").slow == 0.0
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected"),
+    [
+        (["demo", "--offline"], 0),
+        (["demo", "--offline", "--headed"], 250),
+        (["demo", "--offline", "--slow", "0.6"], 600),
+        (["demo", "--offline", "--slow", "0"], 0),
+        (["demo", "--offline", "--headed", "--slow", "0"], 0),
+        (["demo", "--offline", "--headed", "--slow", "0.1"], 100),
+    ],
+)
+def test_delay_ms_defaults_and_slow_override(clean_env, argv, expected):
+    assert cli._delay_ms(parse(*argv)) == expected
+
+
+@pytest.mark.parametrize("bad", ["-0.1", "nan", "inf"])
+def test_delay_ms_rejects_negative_or_non_finite(bad):
+    with pytest.raises(cli.CliError) as excinfo:
+        cli._delay_ms(Namespace(headed=True, slow=float(bad)))
+    assert "--slow must be a number of seconds, zero or greater." in str(excinfo.value)
+
+
+def test_delay_ms_reads_namespace_without_slow_attribute(clean_env):
+    assert cli._delay_ms(Namespace(headed=False)) == 0
+    assert cli._delay_ms(Namespace(headed=True)) == 250
+
+
+@pytest.mark.parametrize(
+    ("env_value", "argv", "expected"),
+    [
+        ("0.4", ["demo", "--offline"], 400),
+        ("0.4", ["demo", "--offline", "--headed"], 400),
+        ("0", ["demo", "--offline", "--headed"], 0),
+        ("1.5", ["demo", "--offline"], 1500),
+        ("0.4", ["demo", "--offline", "--slow", "0.1"], 100),
+        ("0.4", ["demo", "--offline", "--slow", "0"], 0),
+        ("  ", ["demo", "--offline", "--headed"], 250),
+        ("", ["demo", "--offline"], 0),
+    ],
+)
+def test_delay_ms_env_variable_and_precedence(clean_env, env_value, argv, expected):
+    clean_env.setenv("ADT_SLOW_SECONDS", env_value)
+    assert cli._delay_ms(parse(*argv)) == expected
+
+
+@pytest.mark.parametrize("bad", ["abc", "-0.5", "nan", "inf", "1,5"])
+def test_delay_ms_rejects_invalid_env_value(clean_env, bad):
+    clean_env.setenv("ADT_SLOW_SECONDS", bad)
+    with pytest.raises(cli.CliError) as excinfo:
+        cli._delay_ms(parse("demo", "--offline"))
+    assert "ADT_SLOW_SECONDS must be a number of seconds, zero or greater." in str(excinfo.value)
+
+
+def test_resolve_browser_args_reads_slow_env(clean_env, scenarios):
+    clean_env.setenv("ADT_SLOW_SECONDS", "0.3")
+    assert cli._resolve_browser_args(parse("run", "--offline"))["delay_ms"] == 300
+    assert cli._resolve_browser_args(parse("run", "--offline", "--slow", "0.2"))["delay_ms"] == 200
+
+
+def test_resolve_browser_args_includes_delay_ms(clean_env, scenarios):
+    assert cli._resolve_browser_args(parse("run", "--offline"))["delay_ms"] == 0
+    assert cli._resolve_browser_args(parse("run", "--offline", "--headed"))["delay_ms"] == 250
+    assert cli._resolve_browser_args(parse("run", "--offline", "--slow", "0.4"))["delay_ms"] == 400
+    prepared = cli._resolve_browser_args(parse("ask", "assess Priya Sharma", "--offline", "--headed"))
+    assert prepared["delay_ms"] == 250
+    assert prepared["plan"].workflow == "assess"

@@ -812,3 +812,24 @@ def test_runner_offline_healing_fails_cleanly(
     assert runner.driver.heals == []
     assert live_server.store.patients == {}
     assert runner.driver.text_if_visible(sel.ERROR_BANNER) == ""
+
+
+def test_driver_delay_paces_actions_only_when_configured(live_server, page, offline_client, monkeypatch):
+    import time as time_module
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(time_module, "sleep", lambda seconds: sleeps.append(seconds))
+    page.goto(f"{live_server.base_url}/patients/new", wait_until="domcontentloaded")
+
+    fast_driver = ResilientDriver(page, offline_client, timeout_ms=800)
+    fast_driver.fill(sel.field("first_name"), "Fast")
+    fast_driver.select(sel.field("bed"), "GW-1")
+    assert sleeps == []
+    assert fast_driver.delay_ms == 0
+
+    paced_driver = ResilientDriver(page, offline_client, timeout_ms=800, delay_ms=50)
+    paced_driver.fill(sel.field("first_name"), "Slow")
+    paced_driver.select(sel.field("bed"), "GW-1")
+    assert sleeps == [0.05, 0.05]
+    assert page.locator("#first_name").input_value() == "Slow"
+    assert page.locator("#bed").input_value() == "GW-1"

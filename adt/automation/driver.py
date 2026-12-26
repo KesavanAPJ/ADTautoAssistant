@@ -7,6 +7,7 @@ no LLM is available, it fails with a clear error instead of guessing.
 """
 from __future__ import annotations
 
+import time
 from typing import Any
 
 from playwright.sync_api import Error as PlaywrightError
@@ -105,15 +106,22 @@ class ResilientDriver:
         llm: GeminiClient | None = None,
         *,
         timeout_ms: int = 8000,
+        delay_ms: int = 0,
     ) -> None:
         self.page = page
         self.llm = llm
         self.timeout_ms = timeout_ms
+        self.delay_ms = max(0, int(delay_ms))
         self.heals: list[dict[str, Any]] = []
 
     # ------------------------------------------------------------------ helpers
     def reset_heals(self) -> None:
         self.heals.clear()
+
+    def _pause(self) -> None:
+        """Optional pacing delay after an action (0 by default; used for headed demos)."""
+        if self.delay_ms > 0:
+            time.sleep(self.delay_ms / 1000.0)
 
     @staticmethod
     def _target_parts(target: Target | str, description: str | None = None) -> tuple[str, str]:
@@ -198,6 +206,7 @@ class ResilientDriver:
             locator.click(timeout=self.timeout_ms)
         except (PlaywrightError, PlaywrightTimeoutError) as exc:
             raise self._failure("click", desc, used, exc) from exc
+        self._pause()
         return used
 
     def fill(self, target: Target | str, value: Any, description: str | None = None) -> str:
@@ -209,6 +218,7 @@ class ResilientDriver:
             locator.fill(text, timeout=self.timeout_ms)
         except (PlaywrightError, PlaywrightTimeoutError) as exc:
             raise self._failure("fill", desc, used, exc) from exc
+        self._pause()
         return used
 
     def select(self, target: Target | str, value: Any, description: str | None = None) -> str:
@@ -220,6 +230,7 @@ class ResilientDriver:
             locator.select_option(option, timeout=self.timeout_ms)
         except (PlaywrightError, PlaywrightTimeoutError) as exc:
             raise self._failure(f"select {option!r} in", desc, used, exc) from exc
+        self._pause()
         return used
 
     def set_checked(self, target: Target | str, checked: bool, description: str | None = None) -> str:
@@ -235,6 +246,7 @@ class ResilientDriver:
                     locator.uncheck(timeout=self.timeout_ms)
         except (PlaywrightError, PlaywrightTimeoutError) as exc:
             raise self._failure(action, desc, used, exc) from exc
+        self._pause()
         return used
 
     def text(self, target: Target | str, description: str | None = None) -> str:

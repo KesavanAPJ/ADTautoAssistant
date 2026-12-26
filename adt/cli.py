@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import os
 import socket
 import sys
@@ -27,6 +28,8 @@ from adt.models import STAGES, STATUS_LABELS, Scenario, load_scenarios
 
 DEFAULT_PORT = 4310
 DEFAULT_SCENARIO = "john-doe"
+# Pacing delay (seconds) between browser actions/stages for --headed runs.
+DEFAULT_SLOW_SECONDS = 0.25
 
 
 class CliError(RuntimeError):
@@ -331,11 +334,31 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         running.close()
 
 
+def _delay_ms(args: argparse.Namespace) -> int:
+    """Pacing delay in milliseconds: --slow, then ADT_SLOW_SECONDS, then the headed default."""
+    raw = getattr(args, "slow", None)
+    source = "--slow"
+    if raw is None:
+        env_raw = (os.environ.get("ADT_SLOW_SECONDS") or "").strip()
+        if env_raw:
+            source = "ADT_SLOW_SECONDS"
+            try:
+                raw = float(env_raw)
+            except ValueError:
+                raise CliError("ADT_SLOW_SECONDS must be a number of seconds, zero or greater.") from None
+        else:
+            raw = DEFAULT_SLOW_SECONDS if bool(getattr(args, "headed", False)) else 0.0
+    if not math.isfinite(raw) or raw < 0:
+        raise CliError(f"{source} must be a number of seconds, zero or greater.")
+    return int(round(raw * 1000))
+
+
 def _resolve_browser_args(args: argparse.Namespace) -> dict[str, Any]:
     """Load scenarios and (for ask) build the plan before any server/browser starts."""
     force_offline = bool(getattr(args, "offline", False))
     client, _config = _make_client(force_offline)
     scenarios = _load_scenarios()
+    delay_ms = _delay_ms(args)
 
     if args.subcommand == "ask":
         text = " ".join(args.text).strip()
@@ -344,10 +367,23 @@ def _resolve_browser_args(args: argparse.Namespace) -> dict[str, Any]:
         plan = plan_command(text, scenarios, client)
         print(f"Ask         : {text}")
         _print_plan(plan)
-        return {"client": client, "scenarios": scenarios, "plan": plan, "scenario": None}
+        return {
+            "client": client,
+            "scenarios": scenarios,
+            "plan": plan,
+            "scenario": None,
+            "delay_ms": delay_ms,
+        }
 
     key, scenario = _pick_scenario(scenarios, getattr(args, "scenario", None))
-    return {"client": client, "scenarios": scenarios, "plan": None, "scenario": scenario, "scenario_key": key}
+    return {
+        "client": client,
+        "scenarios": scenarios,
+        "plan": None,
+        "scenario": scenario,
+        "scenario_key": key,
+        "delay_ms": delay_ms,
+    }
 
 
 def _cmd_browser(args: argparse.Namespace) -> int:
@@ -360,12 +396,15 @@ def _cmd_browser(args: argparse.Namespace) -> int:
     scenarios: dict[str, Scenario] = prepared["scenarios"]
     plan: Plan | None = prepared["plan"]
     scenario: Scenario | None = prepared["scenario"]
+    delay_ms: int = prepared["delay_ms"]
 
     running = resolve_server(args, verbose=bool(args.verbose))
     try:
         print(f"Demo app    : {running.base_url} ({'reused existing' if not running.owned else 'started in-process'})")
         print(f"AI          : {client.label}")
         print(f"Browser     : Chromium ({'headed' if args.headed else 'headless'})")
+        if delay_ms > 0:
+            print(f"Pace        : {delay_ms} ms per action")
         if scenario is not None:
             print(f"Scenario    : {prepared.get('scenario_key')} — {scenario.title or prepared.get('scenario_key')}")
         if plan is None:
@@ -380,7 +419,7 @@ def _cmd_browser(args: argparse.Namespace) -> int:
                 context = browser.new_context(viewport={"width": 1366, "height": 950})
                 page = context.new_page()
                 try:
-                    runner = AdtRunner(page, running.base_url, client)
+                    runner = AdtRunner(page, running.base_url, client, delay_ms=delay_ms)
                     if plan is not None:
                         result = runner.run_plan(plan, scenarios, through=args.through)
                     else:
@@ -435,6 +474,17 @@ def _add_browser_flags(parser: argparse.ArgumentParser) -> None:
         "--screenshot",
         action="store_true",
         help="Save a full-page screenshot of the final page to screenshots/.",
+    )
+    parser.add_argument(
+        "--slow",
+        type=float,
+        default=None,
+        metavar="SECONDS",
+        help=(
+            "Pause between browser actions and stages, in seconds "
+            f"(env: ADT_SLOW_SECONDS; default: {DEFAULT_SLOW_SECONDS:g} with --headed, "
+            "0 when headless; use --slow 0 to disable)."
+        ),
     )
     parser.add_argument(
         "--keep-open",

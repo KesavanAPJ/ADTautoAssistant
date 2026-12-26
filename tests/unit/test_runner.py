@@ -94,3 +94,30 @@ def test_run_plan_full_cycle_rejects_unknown_through_before_browser_use(scenario
     assert str(excinfo.value) == (
         "Unknown stage 'bogus'. Choose one of: admit, assess, care, transfer, discharge."
     )
+
+
+def test_runner_and_driver_pacing_defaults_and_propagation(monkeypatch):
+    import time as time_module
+
+    from adt.automation import ResilientDriver
+
+    default_runner = runner_without_page()
+    assert default_runner.delay_ms == 0
+    assert default_runner.driver.delay_ms == 0
+
+    paced = AdtRunner(None, "http://127.0.0.1:9", delay_ms=120)  # type: ignore[arg-type]
+    assert paced.delay_ms == 120
+    assert paced.driver.delay_ms == 120
+
+    assert ResilientDriver(None, delay_ms=-5).delay_ms == 0  # type: ignore[arg-type]
+    assert AdtRunner(None, "http://127.0.0.1:9", delay_ms=-5).delay_ms == 0  # type: ignore[arg-type]
+
+    calls: list[float] = []
+    monkeypatch.setattr(time_module, "sleep", lambda seconds: calls.append(seconds))
+    default_runner._stage_pause()
+    default_runner.driver._pause()
+    assert calls == []
+
+    paced.driver._pause()
+    paced._stage_pause()
+    assert calls == [0.12, 0.12]

@@ -37,7 +37,7 @@ The automation drives the demo hospital like a person would: it opens real pages
 - **Document drafting**: the transfer handoff note, discharge summary, and patient education note are drafted from recorded chart facts only — Gemini if available and valid, fact-only templates otherwise.
 - **Deterministic hospital rules**: every clinical, bed, vital-sign, and discharge rule lives in `adt/server/store.py`; neither Gemini nor the runner makes these decisions.
 - **CLI launcher** (`python -m adt ...`): starts or reuses the demo hospital, opens Chromium, runs the plan/scenario, prints a summary, and cleans up.
-- **Offline test suite**: 502 tests (unit + real-browser end-to-end + CLI subprocess end-to-end) that never call Gemini and clean up screenshots they create.
+- **Offline test suite**: 530 tests (unit + real-browser end-to-end + CLI subprocess end-to-end) that never call Gemini and clean up screenshots they create.
 
 > **Demo timing:** a full cycle runs in seconds because the scenario already contains every stage's data. Real ADT unfolds over hours or days across different people and systems — see [8.6 Demo timing vs real-world ADT](#86-demo-timing-vs-real-world-adt).
 
@@ -211,8 +211,9 @@ Environment variables (a `.env` in the project root or normal environment variab
 | `ADT_DEMO_PORT` | `4310` | Default port for the demo hospital when `--port` is not given. Invalid/out-of-range values fall back to 4310. `0` means an ephemeral port. |
 | `ADT_BASE_URL` | *(unset)* | If set, reuse an already-running demo hospital at this URL (must pass `/health`). `--base-url` overrides it. |
 | `ADT_SCENARIOS_DIR` | `<project>/scenarios` | Folder to load `*.json` scenarios from. |
+| `ADT_SLOW_SECONDS` | *(unset)* | Pacing delay in seconds between browser actions and stages. When unset: `0.25` for `--headed` runs, `0` for headless. `0` disables pacing. Invalid/negative values are rejected as a configuration error. `--slow` overrides it. |
 
-CLI flags override environment variables (`--offline`, `--base-url`, `--port`).
+CLI flags override environment variables (`--offline`, `--base-url`, `--port`, `--slow`).
 
 A key is considered usable when it is non-empty, not wrapped in `<...>`, not a known placeholder, and does not contain placeholder fragments (`your-`, `your_`, `placeholder`, `changeme`, `example`, `replace-me`, `replace_me`). `python -m adt list` shows whether Gemini is active or offline, without making any network call.
 
@@ -238,7 +239,8 @@ Run every command from `C:\Projects\adt-automation` using the venv interpreter (
 |---|---|---|
 | `--scenario NAME`, `-s NAME` | `demo`, `run` | Scenario key (default: `john-doe` if present, else the alphabetically first scenario). |
 | `--through STAGE` | `demo`, `run`, `ask` | Stop after `admit`, `assess`, `care`, `transfer`, or `discharge`. For `ask` it applies to a `full_cycle` plan. |
-| `--headed` | `demo`, `run`, `ask` | Show the Chromium window instead of running headless. |
+| `--headed` | `demo`, `run`, `ask` | Show the Chromium window instead of running headless. Headed runs are paced by default (`--slow 0.25`). |
+| `--slow SECONDS` | `demo`, `run`, `ask` | Pause after each browser action and between stages, in seconds (e.g. `--slow 0.5`). Precedence: `--slow`, then `ADT_SLOW_SECONDS`, then default `0.25` with `--headed` or `0` when headless. Use `--slow 0` to disable pacing even when headed. Negative or non-finite values are rejected. |
 | `--screenshot` | `demo`, `run`, `ask` | Save a full-page screenshot to `screenshots\` when the run ends (also on failure, named `error-...`, path printed to stderr). |
 | `--keep-open` | `demo`, `run`, `ask` | Wait for Enter before closing the browser. |
 | `--base-url URL` | `demo`, `run`, `ask` | Reuse a running demo hospital at `URL` instead of starting one. |
@@ -279,7 +281,7 @@ Because an owned server is stopped at the end of the run, state persists across 
 # Full offline ADT cycle for the default scenario (John Doe), headless
 .\.venv\Scripts\python.exe -m adt demo --offline
 
-# Watch it run in a visible browser and keep the final screen
+# Watch it run in a visible browser (automatically paced) and keep the final screen
 .\.venv\Scripts\python.exe -m adt demo --headed --keep-open --offline
 
 # Priya Sharma only through the assessment stage, with a screenshot
@@ -309,7 +311,10 @@ cd C:\Projects\adt-automation
 - `--headed` shows the Chromium window instead of running headless.
 - `--keep-open` leaves the final patient chart on screen and waits for **Enter** in the terminal before closing.
 - Add `--screenshot` to also save a full-page PNG into `screenshots\`.
-- The automated run is fast (a few seconds), so the forms may flash by; the final chart stays open because of `--keep-open`. It shows the **Discharged** status pill, the released bed, and the drafted summary and education note.
+- **Headed runs are paced automatically.** By default there is a 0.25 s pause after each browser action (fill, select, check, click) and between stages, so the forms and banners are actually visible — a full cycle takes roughly 10–15 s instead of a few seconds. When pacing is active the header shows e.g. `Pace        : 250 ms per action`.
+- Control the pace with `--slow SECONDS`: `--slow 0.5` is slower, `--slow 0` disables pacing, and `--slow 0.1` is quicker. Headless runs default to `0` (no delay), so tests stay fast.
+- You can make the default persistent by setting `ADT_SLOW_SECONDS` (in the environment or a `.env` file), e.g. `ADT_SLOW_SECONDS=0.4`. Precedence is **`--slow SECONDS` → `ADT_SLOW_SECONDS` → headed default (0.25) / headless default (0)**. An invalid or negative `ADT_SLOW_SECONDS` fails the command with a configuration error instead of being silently ignored.
+- `--keep-open` is still recommended: pacing slows the run, but the browser closes right after the summary unless you keep it open. The final chart shows the **Discharged** status pill, the released bed, and the drafted summary and education note.
 
 To explore the hospital UI yourself instead of running the automation, start only the server:
 
@@ -406,7 +411,7 @@ Plan(
 3. `_make_client()` builds `LlmConfig.from_env()` (offline forced with `--offline`) and a `GeminiClient`.
 4. Scenarios are loaded from `ADT_SCENARIOS_DIR` or `<project>/scenarios`.
 5. `resolve_server()` connects to / starts the demo hospital (see section 6) and the CLI prints `Demo app : ... (started in-process | reused existing)`.
-6. Chromium is launched with `playwright.sync_api.sync_playwright()` — headless unless `--headed` — in a 1366×950 viewport. `AdtRunner(page, base_url, client)` is created with an 8 s default action timeout.
+6. Chromium is launched with `playwright.sync_api.sync_playwright()` — headless unless `--headed` — in a 1366×950 viewport. `AdtRunner(page, base_url, client, delay_ms=...)` is created with an 8 s default action timeout and the pacing delay (`_delay_ms`: `--slow` seconds × 1000 if given, else `ADT_SLOW_SECONDS` × 1000, else 250 ms when `--headed`, else 0). When pacing is active the header prints `Pace        : <N> ms per action`.
 
 ### 8.2 Stage flow at a glance
 
@@ -456,6 +461,7 @@ Plan(
 ### 8.4 Verification and results
 
 - Every stage verifies via `page.context.request.get("<base_url>/api/...")`; verification mismatches raise `RunnerError("Verification failed after <stage>: ...")`.
+- **Pacing:** `ResilientDriver` sleeps `delay_ms` after each `click`, `fill`, `select`, and `set_checked`; `AdtRunner._run_full_cycle` also sleeps `delay_ms` before each stage after admission. With `delay_ms=0` (the default for headless runs and for direct `AdtRunner`/`ResilientDriver` use in tests) there is no sleep at all. The CLI derives `delay_ms` via `_delay_ms(args)`: `--slow` seconds if given, else `ADT_SLOW_SECONDS` if set, else 0.25 s when `--headed`, else 0.
 - `CycleResult` fields: `registration_number`, `patient_name`, `workflow`, `steps` (list of `{stage, action, detail}`), `drafts` (list of `{name, source, text}`), `heals` (list of `{action, description, original, healed}`), `record` (the final patient JSON from the API).
 - The CLI prints the summary from `CycleResult`; on success it closes the browser and then an owned server. On failure, an owned server is also closed, an optional error screenshot is saved, and the exception message is printed as `Error: ...` with exit code 1.
 
@@ -683,17 +689,17 @@ $env:PYTHONIOENCODING = 'utf-8'
 .\.venv\Scripts\python.exe -m pytest
 ```
 
-At the time of writing the full suite is **502 tests** and takes roughly **85 seconds** on a typical machine (browser/subprocess tests dominate):
+At the time of writing the full suite is **530 tests** and takes roughly **95 seconds** on a typical machine (browser/subprocess tests dominate):
 
-- **478 unit tests** (`tests\unit\`) — fast, no browser:
+- **505 unit tests** (`tests\unit\`) — fast, no browser:
   - `test_gemini.py`: env parsing, defaults, placeholder-key rejection, offline values, timeout/error/empty handling, `generate()` behavior.
   - `test_planner.py`: offline keyword/scenario/reference/override parsing, coercion, notes, Gemini valid/normalized/fenced/defaults/invalid/empty/error responses, fallbacks.
   - `test_drafter.py`: template fact-only content for both scenarios, length bounds and padding/truncation, Gemini payload and validation, fallback behavior.
   - `test_locator.py`: candidate handling, prompt content, strict JSON index validation, failure paths.
   - `test_server.py`: Flask routes, store transitions and rule boundaries, audit trail, API, escaping, banners, post-discharge lockout.
-  - `test_cli.py`: parser defaults, exit codes, env handling, server resolution/reuse/ephemeral ports, plan/result printing, screenshot naming.
-  - `test_runner.py`: `CycleResult`, validation errors for unknown stages/workflows/scenarios/missing references.
-- **16 browser end-to-end tests** (`tests\e2e\test_adt_cycle.py`): full offline John Doe cycle; partial Priya run; staged admit → assess → care → transfer → discharge plans on one chart; server-rule rejections reached through the runner (billing/clinical flags, consent, missing assessment, unknown patient references); fake-Gemini planner driving a full cycle; fake-Gemini drafts (`ai_assisted`) and invalid drafts falling back to templates (`manual`); selector healing for click/fill/select/check and its offline/invalid/no-candidate failure modes; runner surfacing heals and failing cleanly offline.
+  - `test_cli.py`: parser defaults, exit codes, env handling, server resolution/reuse/ephemeral ports, plan/result printing, screenshot naming, `--slow` / `ADT_SLOW_SECONDS` pacing defaults, precedence and validation.
+  - `test_runner.py`: `CycleResult`, validation errors for unknown stages/workflows/scenarios/missing references, pacing delay propagation.
+- **17 browser end-to-end tests** (`tests\e2e\test_adt_cycle.py`): full offline John Doe cycle; partial Priya run; staged admit → assess → care → transfer → discharge plans on one chart; server-rule rejections reached through the runner (billing/clinical flags, consent, missing assessment, unknown patient references); fake-Gemini planner driving a full cycle; fake-Gemini drafts (`ai_assisted`) and invalid drafts falling back to templates (`manual`); selector healing for click/fill/select/check and its offline/invalid/no-candidate failure modes; runner surfacing heals and failing cleanly offline; configured action pacing (sleeps only when `delay_ms` > 0).
 - **8 CLI subprocess end-to-end tests** (`tests\e2e\test_cli_e2e.py`): `list` / key configuration, usage errors and help, early failures before any browser launch, `demo --through assess --screenshot` (verifies the PNG and removes it), `ask` plan-before-run output, rejected discharge exit code 1 and owned-server shutdown, and the cross-process `serve` + reuse + multi-step workflow including closing the server.
 
 Useful subsets / selection (standard pytest; there is no custom scenario option):
