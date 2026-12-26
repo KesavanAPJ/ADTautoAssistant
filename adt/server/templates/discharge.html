@@ -1,0 +1,57 @@
+{% extends "base.html" %}
+{% block title %}Discharge &middot; {{ p.full_name }} &middot; WardFlow ADT{% endblock %}
+{% block content %}
+<nav class="crumbs"><a href="{{ url_for('dashboard') }}">Bed board</a> <span>/</span> <a href="{{ url_for('patient_chart', reg=p.registration_number) }}">{{ p.full_name }}</a> <span>/</span> <span>Discharge</span></nav>
+<div class="page-head">
+  <div>
+    <h1>Discharge preparation</h1>
+    <p class="muted">{{ p.full_name }} &middot; {{ p.registration_number }} &middot; {{ p.department }} {{ p.bed }}</p>
+  </div>
+</div>
+
+{% if warning %}
+<div class="flash flash-warn" role="alert" data-testid="warning-banner">{{ warning }}</div>
+{% endif %}
+
+<form class="card form" method="post" action="{{ url_for('discharge', reg=p.registration_number) }}" autocomplete="off">
+  <fieldset>
+    <legend>Discharge checklist</legend>
+    <div class="check-stack">
+      <label class="check" for="clinically_ready">
+        <input id="clinically_ready" name="clinically_ready" type="checkbox" {% if form.get('clinically_ready') %}checked{% endif %}>
+        <span>Clinically ready for discharge</span>
+      </label>
+      <label class="check" for="billing_cleared">
+        <input id="billing_cleared" name="billing_cleared" type="checkbox" {% if form.get('billing_cleared') %}checked{% endif %}>
+        <span>Billing and insurance clearance completed</span>
+      </label>
+    </div>
+  </fieldset>
+
+  <fieldset>
+    <legend>Discharge documentation</legend>
+    <div class="form-stack">
+      <label for="summary">Discharge summary
+        <textarea id="summary" name="summary" rows="8" placeholder="Reason for admission, hospital course, procedures, discharge medications">{{ form.get('summary', '') }}</textarea>
+      </label>
+      <label for="follow_up">Follow-up plan
+        <textarea id="follow_up" name="follow_up" rows="2" placeholder="Appointments, reviews, warning signs">{{ form.get('follow_up', '') }}</textarea>
+      </label>
+      <label for="education_note">Patient education note
+        <textarea id="education_note" name="education_note" rows="5" placeholder="Plain-language instructions for home care">{{ form.get('education_note', '') }}</textarea>
+      </label>
+      <label for="documentation_source">Documentation source
+        <select id="documentation_source" name="documentation_source">
+          <option value="manual" {% if form.get('documentation_source', 'manual') == 'manual' %}selected{% endif %}>Care team &mdash; manual entry</option>
+          <option value="ai_assisted" {% if form.get('documentation_source') == 'ai_assisted' %}selected{% endif %}>AI-assisted draft, reviewed</option>
+        </select>
+      </label>
+    </div>
+  </fieldset>
+
+  <div class="form-actions">
+    <a class="btn btn-ghost" href="{{ url_for('patient_chart', reg=p.registration_number) }}">Cancel</a>
+    <button class="btn btn-primary" type="submit" data-testid="submit-discharge">Complete discharge</button>
+  </div>
+</form>
+{% endblock %}

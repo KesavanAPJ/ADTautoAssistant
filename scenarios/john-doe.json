@@ -1,0 +1,53 @@
+{
+  "name": "john-doe",
+  "title": "John Doe — community-acquired pneumonia (ward → ICU → discharge)",
+  "patient": {
+    "first_name": "John",
+    "last_name": "Doe",
+    "dob": "1972-04-18",
+    "sex": "Male",
+    "mrn": "MRN-100234",
+    "phone": "555-0142",
+    "address": "12 Elm Street, Springfield",
+    "insurance_provider": "BlueCare Health",
+    "policy_number": "BC-998877",
+    "consent": true
+  },
+  "admission": {
+    "department": "General Ward",
+    "bed": "GW-2",
+    "admitting_physician": "Dr. Anita Rao",
+    "admission_reason": "Community-acquired pneumonia with fever and hypoxia"
+  },
+  "assessment": {
+    "temperature_c": 38.2,
+    "heart_rate": 104,
+    "respiratory_rate": 22,
+    "bp_systolic": 118,
+    "bp_diastolic": 76,
+    "spo2": 94,
+    "history": "3 days of productive cough, fever and shortness of breath. Hypertension on amlodipine. No known drug allergies.",
+    "exam": "Alert and oriented. Crackles at the right lung base. No leg swelling. Capillary refill normal.",
+    "home_medications": "Amlodipine 5 mg once daily."
+  },
+  "care": [
+    {
+      "note": "Initial rounds: febrile, oxygen requirement rising to 4 L/min via nasal cannula. Working diagnosis: severe community-acquired pneumonia.",
+      "orders": "IV ceftriaxone 1 g daily; IV azithromycin 500 mg daily; blood cultures; sputum culture; chest physiotherapy; monitor SpO2 hourly.",
+      "medications_administered": "Ceftriaxone 1 g IV at 09:00; azithromycin 500 mg IV at 09:15; paracetamol 650 mg PO for fever at 10:00.",
+      "diagnostics": "Chest X-ray: right lower lobe consolidation. WBC 14.2 x10^9/L. CRP 96 mg/L. Blood cultures pending."
+    }
+  ],
+  "transfer": {
+    "to_department": "ICU",
+    "to_bed": "ICU-1",
+    "reason": "Rising oxygen requirement and sepsis risk — needs continuous monitoring and high-flow oxygen.",
+    "handoff_note": ""
+  },
+  "discharge": {
+    "clinically_ready": true,
+    "billing_cleared": true,
+    "follow_up": "Review in respiratory clinic in 1 week. Repeat chest X-ray in 4 weeks. Return to the emergency department if breathless, febrile or confused.",
+    "education_topics": "Complete the full antibiotic course; use the incentive spirometer every hour while awake; hand hygiene; when to seek urgent care."
+  }
+}

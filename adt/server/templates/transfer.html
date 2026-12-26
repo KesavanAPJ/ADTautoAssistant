@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+{% block title %}Transfer patient &middot; {{ p.full_name }} &middot; WardFlow ADT{% endblock %}
+{% block content %}
+<nav class="crumbs"><a href="{{ url_for('dashboard') }}">Bed board</a> <span>/</span> <a href="{{ url_for('patient_chart', reg=p.registration_number) }}">{{ p.full_name }}</a> <span>/</span> <span>Transfer</span></nav>
+<div class="page-head">
+  <div>
+    <h1>Transfer patient</h1>
+    <p class="muted">{{ p.full_name }} &middot; {{ p.registration_number }} &middot; currently {{ p.department }} &middot; bed {{ p.bed }}</p>
+  </div>
+</div>
+
+<form class="card form" method="post" action="{{ url_for('transfer', reg=p.registration_number) }}" autocomplete="off">
+  <fieldset>
+    <legend>Destination &amp; handoff</legend>
+    <div class="form-stack">
+      <label for="to_bed">Destination bed
+        <select id="to_bed" name="to_bed">
+          <option value="">Select an available bed&hellip;</option>
+          {% for b in available_beds %}
+          <option value="{{ b.id }}" {% if form.get('to_bed') == b.id %}selected{% endif %}>{{ b.department }} &mdash; {{ b.id }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <label for="reason">Reason for transfer
+        <textarea id="reason" name="reason" rows="2" placeholder="Why the patient needs a different unit or level of care">{{ form.get('reason', '') }}</textarea>
+      </label>
+      <label for="handoff_note">Handoff note <span class="hint">(SBAR; generated from chart facts if left blank in automation)</span>
+        <textarea id="handoff_note" name="handoff_note" rows="4" placeholder="Situation, background, assessment, recommendation">{{ form.get('handoff_note', '') }}</textarea>
+      </label>
+    </div>
+  </fieldset>
+
+  <div class="form-actions">
+    <a class="btn btn-ghost" href="{{ url_for('patient_chart', reg=p.registration_number) }}">Cancel</a>
+    <button class="btn btn-primary" type="submit" data-testid="submit-transfer" {% if not available_beds %}disabled{% endif %}>Transfer patient</button>
+  </div>
+</form>
+{% endblock %}

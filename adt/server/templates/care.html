@@ -1,0 +1,36 @@
+{% extends "base.html" %}
+{% block title %}Care round &middot; {{ p.full_name }} &middot; WardFlow ADT{% endblock %}
+{% block content %}
+<nav class="crumbs"><a href="{{ url_for('dashboard') }}">Bed board</a> <span>/</span> <a href="{{ url_for('patient_chart', reg=p.registration_number) }}">{{ p.full_name }}</a> <span>/</span> <span>Care round</span></nav>
+<div class="page-head">
+  <div>
+    <h1>Inpatient care round</h1>
+    <p class="muted">{{ p.full_name }} &middot; {{ p.registration_number }} &middot; {{ p.department }} {{ p.bed }}</p>
+  </div>
+</div>
+
+<form class="card form" method="post" action="{{ url_for('care', reg=p.registration_number) }}" autocomplete="off">
+  <fieldset>
+    <legend>Monitoring &amp; treatment</legend>
+    <div class="form-stack">
+      <label for="note">Round note
+        <textarea id="note" name="note" rows="3" placeholder="Clinical progress and findings on rounds">{{ form.get('note', '') }}</textarea>
+      </label>
+      <label for="orders">Treatment orders
+        <textarea id="orders" name="orders" rows="3" placeholder="Medicines, oxygen, nursing instructions">{{ form.get('orders', '') }}</textarea>
+      </label>
+      <label for="medications_administered">Medications administered
+        <textarea id="medications_administered" name="medications_administered" rows="2" placeholder="Drug, dose, route and time given">{{ form.get('medications_administered', '') }}</textarea>
+      </label>
+      <label for="diagnostics">Diagnostics
+        <textarea id="diagnostics" name="diagnostics" rows="2" placeholder="Laboratory and imaging results">{{ form.get('diagnostics', '') }}</textarea>
+      </label>
+    </div>
+  </fieldset>
+
+  <div class="form-actions">
+    <a class="btn btn-ghost" href="{{ url_for('patient_chart', reg=p.registration_number) }}">Cancel</a>
+    <button class="btn btn-primary" type="submit" data-testid="submit-care">Save care round</button>
+  </div>
+</form>
+{% endblock %}

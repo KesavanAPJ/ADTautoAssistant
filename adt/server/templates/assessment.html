@@ -1,0 +1,57 @@
+{% extends "base.html" %}
+{% block title %}Initial assessment &middot; {{ p.full_name }} &middot; WardFlow ADT{% endblock %}
+{% block content %}
+<nav class="crumbs"><a href="{{ url_for('dashboard') }}">Bed board</a> <span>/</span> <a href="{{ url_for('patient_chart', reg=p.registration_number) }}">{{ p.full_name }}</a> <span>/</span> <span>Initial assessment</span></nav>
+<div class="page-head">
+  <div>
+    <h1>Initial clinical assessment</h1>
+    <p class="muted">{{ p.full_name }} &middot; {{ p.registration_number }} &middot; {{ p.department }} {{ p.bed }}</p>
+  </div>
+</div>
+
+<form class="card form" method="post" action="{{ url_for('assessment', reg=p.registration_number) }}" autocomplete="off">
+  <fieldset>
+    <legend>Baseline vital signs</legend>
+    <div class="form-grid form-grid-3">
+      <label for="temperature_c">Temperature (&deg;C)
+        <input id="temperature_c" name="temperature_c" type="number" step="0.1" inputmode="decimal" value="{{ form.get('temperature_c', '') }}" placeholder="e.g. 37.0">
+      </label>
+      <label for="heart_rate">Heart rate (bpm)
+        <input id="heart_rate" name="heart_rate" type="number" step="1" inputmode="numeric" value="{{ form.get('heart_rate', '') }}" placeholder="e.g. 80">
+      </label>
+      <label for="respiratory_rate">Respiratory rate (/min)
+        <input id="respiratory_rate" name="respiratory_rate" type="number" step="1" inputmode="numeric" value="{{ form.get('respiratory_rate', '') }}" placeholder="e.g. 16">
+      </label>
+      <label for="bp_systolic">Systolic blood pressure (mmHg)
+        <input id="bp_systolic" name="bp_systolic" type="number" step="1" inputmode="numeric" value="{{ form.get('bp_systolic', '') }}" placeholder="e.g. 120">
+      </label>
+      <label for="bp_diastolic">Diastolic blood pressure (mmHg)
+        <input id="bp_diastolic" name="bp_diastolic" type="number" step="1" inputmode="numeric" value="{{ form.get('bp_diastolic', '') }}" placeholder="e.g. 80">
+      </label>
+      <label for="spo2">SpO<sub>2</sub> (%)
+        <input id="spo2" name="spo2" type="number" step="1" inputmode="numeric" value="{{ form.get('spo2', '') }}" placeholder="e.g. 98">
+      </label>
+    </div>
+  </fieldset>
+
+  <fieldset>
+    <legend>Clinical history &amp; examination</legend>
+    <div class="form-stack">
+      <label for="history">Medical history
+        <textarea id="history" name="history" rows="3" placeholder="Presenting illness, past history, allergies">{{ form.get('history', '') }}</textarea>
+      </label>
+      <label for="exam">Physical examination
+        <textarea id="exam" name="exam" rows="3" placeholder="General appearance and system findings">{{ form.get('exam', '') }}</textarea>
+      </label>
+      <label for="home_medications">Home medications
+        <textarea id="home_medications" name="home_medications" rows="2" placeholder="Regular medicines before admission (or None)">{{ form.get('home_medications', '') }}</textarea>
+      </label>
+    </div>
+  </fieldset>
+
+  <div class="form-actions">
+    <a class="btn btn-ghost" href="{{ url_for('patient_chart', reg=p.registration_number) }}">Cancel</a>
+    <button class="btn btn-primary" type="submit" data-testid="submit-assessment">{{ 'Update assessment' if p.assessment else 'Save assessment' }}</button>
+  </div>
+</form>
+{% endblock %}

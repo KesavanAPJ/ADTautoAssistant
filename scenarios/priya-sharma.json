@@ -1,0 +1,53 @@
+{
+  "name": "priya-sharma",
+  "title": "Priya Sharma — acute appendicitis (ED → ward → discharge)",
+  "patient": {
+    "first_name": "Priya",
+    "last_name": "Sharma",
+    "dob": "1997-02-09",
+    "sex": "Female",
+    "mrn": "MRN-100871",
+    "phone": "555-0188",
+    "address": "48 Lakeview Road, Springfield",
+    "insurance_provider": "MediShield",
+    "policy_number": "MS-441120",
+    "consent": true
+  },
+  "admission": {
+    "department": "Emergency",
+    "bed": "ED-2",
+    "admitting_physician": "Dr. Marcus Lee",
+    "admission_reason": "Acute appendicitis — laparoscopic appendectomy planned"
+  },
+  "assessment": {
+    "temperature_c": 37.8,
+    "heart_rate": 96,
+    "respiratory_rate": 18,
+    "bp_systolic": 124,
+    "bp_diastolic": 78,
+    "spo2": 99,
+    "history": "24 hours of periumbilical pain migrating to the right lower quadrant, with nausea and anorexia. No prior surgery. No known drug allergies.",
+    "exam": "Soft abdomen with tenderness and guarding at McBurney's point. No rebound. Alert and hydrated.",
+    "home_medications": "None."
+  },
+  "care": [
+    {
+      "note": "Post-operative day 1 after laparoscopic appendectomy: afebrile, pain controlled, tolerating oral fluids and mobilising.",
+      "orders": "Paracetamol 1 g PO every 6 hours as needed; ibuprofen 400 mg PO every 8 hours with food; encourage early ambulation; regular diet as tolerated.",
+      "medications_administered": "Paracetamol 1 g PO at 08:00; ibuprofen 400 mg PO at 08:00.",
+      "diagnostics": "Histopathology: acute uncomplicated appendicitis. CBC: WBC 9.8 x10^9/L."
+    }
+  ],
+  "transfer": {
+    "to_department": "General Ward",
+    "to_bed": "GW-4",
+    "reason": "Post-operative recovery on the surgical ward — no ICU-level monitoring required.",
+    "handoff_note": ""
+  },
+  "discharge": {
+    "clinically_ready": true,
+    "billing_cleared": true,
+    "follow_up": "Review in the surgical outpatient clinic in 10 days for wound check and suture removal. Return if fever, worsening abdominal pain or wound discharge.",
+    "education_topics": "Keep the wound clean and dry for 48 hours; avoid heavy lifting for 2 weeks; use analgesics only as prescribed; recognise signs of wound infection."
+  }
+}

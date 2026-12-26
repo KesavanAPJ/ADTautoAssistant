@@ -1,0 +1,104 @@
+{% extends "base.html" %}
+{% block title %}Bed board &middot; WardFlow ADT{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>Bed board</h1>
+    <p class="muted">Live view of beds and inpatients across the hospital.</p>
+  </div>
+</div>
+
+<section class="stats-grid" aria-label="Unit summary">
+  <div class="stat-card">
+    <span class="stat-label">Available beds</span>
+    <span class="stat-value" data-testid="stat-available">{{ stats.available }}</span>
+  </div>
+  <div class="stat-card">
+    <span class="stat-label">Occupied beds</span>
+    <span class="stat-value" data-testid="stat-occupied">{{ stats.occupied }}</span>
+  </div>
+  <div class="stat-card">
+    <span class="stat-label">Inpatients</span>
+    <span class="stat-value">{{ stats.inpatients }}</span>
+  </div>
+  <div class="stat-card">
+    <span class="stat-label">Discharged</span>
+    <span class="stat-value">{{ stats.discharged }}</span>
+  </div>
+</section>
+
+<section class="panel">
+  <div class="panel-head">
+    <h2>Bed availability</h2>
+    <span class="muted small">{{ stats.total }} beds</span>
+  </div>
+  <div class="wards">
+    {% for dept in departments %}
+    <div class="ward">
+      <h3>{{ dept }}</h3>
+      <div class="bed-grid">
+        {% for b in beds if b.department == dept %}
+          {% if b.patient_reg %}
+          <a class="bed bed-occupied" href="{{ url_for('patient_chart', reg=b.patient_reg) }}" data-testid="bed-{{ b.id }}" data-status="occupied">
+            <span class="bed-id">{{ b.id }}</span>
+            <span class="bed-tag">Occupied</span>
+            <span class="bed-patient">{{ b.patient_name }}</span>
+          </a>
+          {% else %}
+          <div class="bed bed-available" data-testid="bed-{{ b.id }}" data-status="available">
+            <span class="bed-id">{{ b.id }}</span>
+            <span class="bed-tag">Available</span>
+          </div>
+          {% endif %}
+        {% endfor %}
+      </div>
+    </div>
+    {% endfor %}
+  </div>
+</section>
+
+<section class="panel">
+  <div class="panel-head">
+    <h2>Patients</h2>
+    <span class="muted small">{{ patients|length }} record{{ '' if patients|length == 1 else 's' }}</span>
+  </div>
+  {% if patients %}
+  <div class="table-wrap">
+    <table class="table" data-testid="patients-table">
+      <thead>
+        <tr>
+          <th>Registration</th>
+          <th>Patient</th>
+          <th>MRN</th>
+          <th>Location</th>
+          <th>Status</th>
+          <th>Admitted</th>
+          <th></th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for p in patients %}
+        <tr data-testid="patient-row-{{ p.registration_number }}">
+          <td class="mono">{{ p.registration_number }}</td>
+          <td><strong>{{ p.full_name }}</strong></td>
+          <td class="mono">{{ p.mrn }}</td>
+          <td>
+            {% if p.status == 'discharged' %}
+              <span class="muted">Bed released</span>
+            {% else %}
+              {{ p.department }} &middot; {{ p.bed }}
+            {% endif %}
+          </td>
+          <td><span class="pill pill-{{ p.status }}">{{ status_label[p.status] }}</span></td>
+          <td class="muted small">{{ fmt_time(p.admitted_at) }}</td>
+          <td><a class="link" href="{{ url_for('patient_chart', reg=p.registration_number) }}">Open chart &rarr;</a></td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <div class="empty">No patients yet. Start with <a href="{{ url_for('new_patient') }}">a new admission</a>.</div>
+  {% endif %}
+</section>
+{% endblock %}

@@ -1,0 +1,85 @@
+{% extends "base.html" %}
+{% block title %}New admission &middot; WardFlow ADT{% endblock %}
+{% block content %}
+<nav class="crumbs"><a href="{{ url_for('dashboard') }}">Bed board</a> <span>/</span> <span>New admission</span></nav>
+<div class="page-head">
+  <div>
+    <h1>Register &amp; admit patient</h1>
+    <p class="muted">Collect demographics, insurance and consent, then assign an inpatient bed.</p>
+  </div>
+</div>
+
+<form class="card form" method="post" action="{{ url_for('new_patient') }}" autocomplete="off">
+  <fieldset>
+    <legend>Patient demographics</legend>
+    <div class="form-grid">
+      <label for="first_name">First name
+        <input id="first_name" name="first_name" type="text" value="{{ form.get('first_name', '') }}" placeholder="e.g. John">
+      </label>
+      <label for="last_name">Last name
+        <input id="last_name" name="last_name" type="text" value="{{ form.get('last_name', '') }}" placeholder="e.g. Doe">
+      </label>
+      <label for="dob">Date of birth
+        <input id="dob" name="dob" type="date" value="{{ form.get('dob', '') }}">
+      </label>
+      <label for="sex">Sex
+        <select id="sex" name="sex">
+          {% for s in sex_options %}
+          <option value="{{ s }}" {% if form.get('sex') == s %}selected{% endif %}>{{ s }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <label for="mrn">Medical record number <span class="hint">(optional &mdash; generated if blank)</span>
+        <input id="mrn" name="mrn" type="text" value="{{ form.get('mrn', '') }}" placeholder="MRN-100234">
+      </label>
+      <label for="phone">Phone
+        <input id="phone" name="phone" type="text" value="{{ form.get('phone', '') }}" placeholder="555-0142">
+      </label>
+      <label for="address" class="span-2">Address
+        <input id="address" name="address" type="text" value="{{ form.get('address', '') }}" placeholder="Street, city">
+      </label>
+    </div>
+  </fieldset>
+
+  <fieldset>
+    <legend>Insurance &amp; consent</legend>
+    <div class="form-grid">
+      <label for="insurance_provider">Insurance provider
+        <input id="insurance_provider" name="insurance_provider" type="text" value="{{ form.get('insurance_provider', '') }}" placeholder="e.g. BlueCare Health">
+      </label>
+      <label for="policy_number">Policy number
+        <input id="policy_number" name="policy_number" type="text" value="{{ form.get('policy_number', '') }}" placeholder="e.g. BC-998877">
+      </label>
+    </div>
+    <label class="check" for="consent">
+      <input id="consent" name="consent" type="checkbox" {% if form.get('consent') %}checked{% endif %}>
+      <span>Signed consent form obtained and on file</span>
+    </label>
+  </fieldset>
+
+  <fieldset>
+    <legend>Admission</legend>
+    <div class="form-grid">
+      <label for="bed">Assigned bed
+        <select id="bed" name="bed">
+          <option value="">Select an available bed&hellip;</option>
+          {% for b in available_beds %}
+          <option value="{{ b.id }}" {% if form.get('bed') == b.id %}selected{% endif %}>{{ b.department }} &mdash; {{ b.id }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <label for="admitting_physician">Admitting physician
+        <input id="admitting_physician" name="admitting_physician" type="text" value="{{ form.get('admitting_physician', '') }}" placeholder="e.g. Dr. Anita Rao">
+      </label>
+      <label for="admission_reason" class="span-2">Reason for admission
+        <textarea id="admission_reason" name="admission_reason" rows="2" placeholder="Presenting complaint and working diagnosis">{{ form.get('admission_reason', '') }}</textarea>
+      </label>
+    </div>
+  </fieldset>
+
+  <div class="form-actions">
+    <a class="btn btn-ghost" href="{{ url_for('dashboard') }}">Cancel</a>
+    <button class="btn btn-primary" type="submit" data-testid="submit-admission" {% if not available_beds %}disabled{% endif %}>Admit patient</button>
+  </div>
+</form>
+{% endblock %}

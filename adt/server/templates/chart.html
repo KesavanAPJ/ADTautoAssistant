@@ -1,0 +1,170 @@
+{% extends "base.html" %}
+{% block title %}{{ p.full_name }} &middot; WardFlow ADT{% endblock %}
+{% block content %}
+<nav class="crumbs"><a href="{{ url_for('dashboard') }}">Bed board</a> <span>/</span> <span>{{ p.full_name }}</span></nav>
+
+<div class="card chart-head">
+  <div>
+    <div class="chart-name-row">
+      <h1>{{ p.full_name }}</h1>
+      <span class="pill pill-{{ p.status }}" data-testid="status-pill" data-status="{{ p.status }}">{{ status_label[p.status] }}</span>
+    </div>
+    <div class="meta-row">
+      <span>Reg no <strong class="mono" data-testid="reg-number">{{ p.registration_number }}</strong></span>
+      <span>MRN <strong class="mono">{{ p.mrn }}</strong></span>
+      <span>
+        {% if p.status == 'discharged' %}
+          Discharged &middot; bed released
+        {% else %}
+          {{ p.department }} &middot; bed {{ p.bed }}
+        {% endif %}
+      </span>
+      <span>Admitted {{ fmt_time(p.admitted_at) }}</span>
+    </div>
+  </div>
+</div>
+
+<section class="panel actions-panel">
+  <div class="panel-head">
+    <h2>Next steps</h2>
+    <span class="muted small">{{ status_hint[p.status] }}</span>
+  </div>
+  <div class="action-row">
+    {% if p.status == 'discharged' %}
+      <p class="muted">This patient has been discharged. The chart is read-only and the bed has been released.</p>
+    {% else %}
+      <a class="btn btn-secondary" href="{{ url_for('assessment', reg=p.registration_number) }}" data-testid="action-assessment">{{ 'Update assessment' if p.assessment else 'Initial assessment' }}</a>
+      {% if p.assessment %}
+        <a class="btn btn-secondary" href="{{ url_for('care', reg=p.registration_number) }}" data-testid="action-care">Record care round</a>
+      {% else %}
+        <span class="btn btn-disabled" aria-disabled="true" title="Complete the initial assessment first">Record care round</span>
+      {% endif %}
+      <a class="btn btn-secondary" href="{{ url_for('transfer', reg=p.registration_number) }}" data-testid="action-transfer">Transfer patient</a>
+      {% if p.assessment %}
+        <a class="btn btn-danger-ghost" href="{{ url_for('discharge', reg=p.registration_number) }}" data-testid="action-discharge">Prepare discharge</a>
+      {% else %}
+        <span class="btn btn-disabled" aria-disabled="true" title="Complete the initial assessment first">Prepare discharge</span>
+      {% endif %}
+    {% endif %}
+  </div>
+</section>
+
+<div class="two-col">
+  <section class="panel">
+    <div class="panel-head"><h2>Demographics &amp; admission</h2></div>
+    <dl class="dl-grid">
+      <div><dt>Date of birth</dt><dd>{{ p.dob }}</dd></div>
+      <div><dt>Sex</dt><dd>{{ p.sex }}</dd></div>
+      <div><dt>Phone</dt><dd>{{ p.phone }}</dd></div>
+      <div><dt>Consent</dt><dd>{{ 'Signed consent on file' if p.consent else 'Missing' }}</dd></div>
+      <div class="span-2"><dt>Address</dt><dd>{{ p.address }}</dd></div>
+      <div><dt>Insurance</dt><dd>{{ p.insurance_provider }}</dd></div>
+      <div><dt>Policy number</dt><dd class="mono">{{ p.policy_number }}</dd></div>
+      <div><dt>Admitting physician</dt><dd>{{ p.admitting_physician }}</dd></div>
+      <div><dt>Admitted</dt><dd>{{ fmt_time(p.admitted_at) }}</dd></div>
+      <div class="span-2"><dt>Reason for admission</dt><dd>{{ p.admission_reason }}</dd></div>
+    </dl>
+  </section>
+
+  <section class="panel" data-testid="assessment-section">
+    <div class="panel-head">
+      <h2>Initial clinical assessment</h2>
+      {% if p.assessment %}<span class="muted small">Recorded {{ fmt_time(p.assessment.recorded_at) }}</span>{% endif %}
+    </div>
+    {% if p.assessment %}
+      {% set a = p.assessment %}
+      <div class="vitals-grid">
+        <div class="vital"><span>Temperature</span><strong>{{ a.temperature_c }} &deg;C</strong></div>
+        <div class="vital"><span>Heart rate</span><strong>{{ a.heart_rate }} bpm</strong></div>
+        <div class="vital"><span>Respiratory rate</span><strong>{{ a.respiratory_rate }} /min</strong></div>
+        <div class="vital"><span>Blood pressure</span><strong>{{ a.bp_systolic }}/{{ a.bp_diastolic }} mmHg</strong></div>
+        <div class="vital"><span>SpO<sub>2</sub></span><strong>{{ a.spo2 }} %</strong></div>
+      </div>
+      <div class="note-list">
+        <div><h4>Medical history</h4><p>{{ a.history }}</p></div>
+        <div><h4>Physical examination</h4><p>{{ a.exam }}</p></div>
+        <div><h4>Home medications</h4><p>{{ a.home_medications }}</p></div>
+      </div>
+    {% else %}
+      <p class="muted">Not recorded yet. Use <strong>Initial assessment</strong> to capture baseline vitals, history and examination.</p>
+    {% endif %}
+  </section>
+</div>
+
+<section class="panel" data-testid="care-section">
+  <div class="panel-head">
+    <h2>Inpatient care &amp; monitoring</h2>
+    <span class="muted small">{{ p.care_rounds|length }} care round{{ '' if p.care_rounds|length == 1 else 's' }}</span>
+  </div>
+  {% if p.care_rounds %}
+    {% for r in p.care_rounds %}
+    <article class="round-card">
+      <div class="round-head"><h3>Care round {{ loop.index }}</h3><span class="muted small">{{ fmt_time(r.recorded_at) }}</span></div>
+      <div class="note-list">
+        <div><h4>Round note</h4><p>{{ r.note }}</p></div>
+        <div><h4>Treatment orders</h4><p>{{ r.orders }}</p></div>
+        <div><h4>Medications administered</h4><p>{{ r.medications_administered }}</p></div>
+        <div><h4>Diagnostics</h4><p>{{ r.diagnostics }}</p></div>
+      </div>
+    </article>
+    {% endfor %}
+  {% else %}
+    <p class="muted">No care rounds recorded yet.</p>
+  {% endif %}
+</section>
+
+<section class="panel" data-testid="transfers-section">
+  <div class="panel-head">
+    <h2>Transfers &amp; handoffs</h2>
+    <span class="muted small">{{ p.transfers|length }} transfer{{ '' if p.transfers|length == 1 else 's' }}</span>
+  </div>
+  {% if p.transfers %}
+    <ol class="timeline">
+      {% for t in p.transfers %}
+      <li>
+        <div class="timeline-head">
+          <strong>{{ t.from_department }} {{ t.from_bed }} &rarr; {{ t.to_department }} {{ t.to_bed }}</strong>
+          <span class="muted small">{{ fmt_time(t.transferred_at) }}</span>
+        </div>
+        <p><span class="label-inline">Reason:</span> {{ t.reason }}</p>
+        <p><span class="label-inline">Handoff note:</span> {{ t.handoff_note }}</p>
+      </li>
+      {% endfor %}
+    </ol>
+  {% else %}
+    <p class="muted">No transfers recorded.</p>
+  {% endif %}
+</section>
+
+<section class="panel" data-testid="discharge-section">
+  <div class="panel-head">
+    <h2>Discharge</h2>
+    {% if p.discharge %}<span class="muted small">Discharged {{ fmt_time(p.discharge.discharged_at) }}</span>{% endif %}
+  </div>
+  {% if p.discharge %}
+    {% set d = p.discharge %}
+    <div class="checklist">
+      <span class="check-ok">Clinically ready for discharge</span>
+      <span class="check-ok">Billing &amp; insurance cleared</span>
+      <span class="check-ok">Documentation: {{ 'AI-assisted draft, reviewed' if d.documentation_source == 'ai_assisted' else 'Manual entry' }}</span>
+    </div>
+    <h4>Discharge summary</h4>
+    <p class="prose">{{ d.summary }}</p>
+    <div class="note-list">
+      <div><h4>Patient education</h4><p>{{ d.education_note }}</p></div>
+      <div><h4>Follow-up plan</h4><p>{{ d.follow_up }}</p></div>
+    </div>
+  {% else %}
+    <p class="muted">Not discharged yet.</p>
+  {% endif %}
+</section>
+
+<section class="panel">
+  <div class="panel-head"><h2>Activity log</h2><span class="muted small">{{ p.audit|length }} event{{ '' if p.audit|length == 1 else 's' }}</span></div>
+  <ul class="audit-list">
+    {% for event in p.audit %}
+    <li><span class="audit-time">{{ fmt_time(event.at) }}</span><span class="audit-action">{{ event.action }}</span><span>{{ event.detail }}</span></li>
+    {% endfor %}
+  </ul>
+</section>
+{% endblock %}
