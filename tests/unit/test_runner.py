@@ -20,6 +20,7 @@ def test_cycle_result_to_dict_serialises_all_fields():
         steps=[{"stage": "admit", "action": "a", "detail": "d"}],
         drafts=[{"name": "summary", "source": "template", "text": "t"}],
         heals=[{"action": "click", "description": "x", "original": "#a", "healed": "#b"}],
+        reviews=[{"id": "REV-0001", "kind": "stage", "decision": "approved"}],
         record={"status": "admitted"},
     )
     data = result.to_dict()
@@ -30,6 +31,7 @@ def test_cycle_result_to_dict_serialises_all_fields():
         "steps": [{"stage": "admit", "action": "a", "detail": "d"}],
         "drafts": [{"name": "summary", "source": "template", "text": "t"}],
         "heals": [{"action": "click", "description": "x", "original": "#a", "healed": "#b"}],
+        "reviews": [{"id": "REV-0001", "kind": "stage", "decision": "approved"}],
         "record": {"status": "admitted"},
     }
 
@@ -39,8 +41,33 @@ def test_cycle_result_defaults_are_independent():
     second = CycleResult(registration_number="REG-2", patient_name="B", workflow="care")
     first.steps.append({"stage": "admit"})
     first.drafts.append({"name": "draft"})
+    first.reviews.append({"id": "REV-0001"})
     assert second.steps == [] and second.drafts == [] and second.heals == []
+    assert second.reviews == []
     assert second.record is None
+
+
+def test_runner_hitl_defaults_and_zero_timeout_allowed():
+    runner = runner_without_page()
+    assert runner.hitl is False
+    assert runner.review_timeout_s == 900.0
+    assert runner.review_poll_ms == 250
+    assert runner.on_review is None
+    assert runner.reviews == []
+
+    indefinite = AdtRunner(
+        None, "http://127.0.0.1:9", hitl=True, review_timeout_s=0, review_poll_ms=0  # type: ignore[arg-type]
+    )
+    assert indefinite.hitl is True
+    assert indefinite.review_timeout_s == 0.0
+    assert indefinite.review_poll_ms == 1  # clamped to at least 1 ms
+
+
+@pytest.mark.parametrize("bad", [-0.1, -1, float("nan"), float("inf"), float("-inf")])
+def test_runner_rejects_invalid_review_timeout(bad):
+    with pytest.raises(RunnerError) as excinfo:
+        AdtRunner(None, "http://127.0.0.1:9", review_timeout_s=bad)  # type: ignore[arg-type]
+    assert str(excinfo.value) == "review_timeout_s must be zero or a positive number of seconds."
 
 
 def test_run_scenario_rejects_unknown_through():

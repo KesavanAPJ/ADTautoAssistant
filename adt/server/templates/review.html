@@ -1,0 +1,147 @@
+{% extends "base.html" %}
+{% block title %}Human review &middot; WardFlow ADT{% endblock %}
+{% block content %}
+<nav class="crumbs"><a href="{{ url_for('dashboard') }}">Bed board</a> <span>/</span> <span>Human review</span></nav>
+
+<div class="page-head">
+  <div>
+    <h1>Human review queue</h1>
+    <p class="muted">Approve, edit, or reject each action the automation proposes before it is submitted to the chart.</p>
+  </div>
+  <a class="btn btn-secondary btn-sm" href="{{ url_for('review_queue', reviewer=reviewer) }}" data-testid="review-refresh">Refresh queue</a>
+</div>
+
+{% if pending %}
+  {% for r in pending %}
+  <article class="panel review-card" data-testid="review-card-{{ r.id }}" data-review-id="{{ r.id }}" data-kind="{{ r.kind }}" data-stage="{{ r.stage }}">
+    <div class="panel-head">
+      <div class="review-title-row">
+        <span class="review-kind review-kind-{{ r.kind }}">{{ 'Stage' if r.kind == 'stage' else 'Draft' }}</span>
+        <h2>{{ r.title }}</h2>
+      </div>
+      <span class="muted small mono">{{ r.id }} &middot; {{ r.stage }} &middot; {{ fmt_time(r.created_at) }}</span>
+    </div>
+    {% if r.summary %}<p class="muted review-summary">{{ r.summary }}</p>{% endif %}
+
+    {% if r.fields %}
+    <div class="table-wrap">
+      <table class="table review-fields" data-testid="review-fields-{{ r.id }}">
+        <thead><tr><th>Field</th><th>Proposed value</th></tr></thead>
+        <tbody>
+          {% for f in r.fields %}
+          <tr>
+            <td class="review-field-label">{{ f.label }}</td>
+            <td><div class="review-field-value">{{ f.value if f.value != '' else '—' }}</div></td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% endif %}
+
+    {% if r.kind == 'draft' %}
+    <div class="review-draft-meta">
+      <span class="pill review-source review-source-{{ r.draft_source or 'provided' }}">Draft source: {{ r.draft_source or 'provided' }}</span>
+      {% if r.editable %}<span class="muted small">Edit the text below if needed &mdash; the submitted document will match exactly what is approved here.</span>{% endif %}
+    </div>
+    {% endif %}
+
+    <form method="post" action="{{ url_for('review_decision', review_id=r.id) }}" class="form review-form" data-testid="review-form-{{ r.id }}">
+      {% if r.kind == 'draft' %}
+      <label class="review-textarea-label">Document text
+        <textarea name="edited_text" rows="12" class="review-textarea" data-testid="review-text-{{ r.id }}" {% if not r.editable %}readonly{% endif %} required>{{ r.draft_text }}</textarea>
+      </label>
+      {% endif %}
+      <div class="review-decision-grid">
+        <label>Reviewer
+          <input type="text" name="reviewer" value="{{ reviewer }}" placeholder="Reviewer" maxlength="80" autocomplete="name" data-testid="review-reviewer-{{ r.id }}">
+        </label>
+        <label>Note / reason <span class="hint">optional &mdash; recorded with the decision</span>
+          <input type="text" name="note" placeholder="Optional note or rejection reason" maxlength="500" data-testid="review-note-{{ r.id }}">
+        </label>
+      </div>
+      <div class="form-actions review-actions">
+        <button type="submit" name="decision" value="rejected" class="btn btn-danger-ghost" data-testid="review-reject-{{ r.id }}">Reject</button>
+        <button type="submit" name="decision" value="approved" class="btn btn-primary" data-testid="review-approve-{{ r.id }}">{{ 'Approve edits & submit' if r.kind == 'draft' else 'Approve & submit' }}</button>
+      </div>
+    </form>
+  </article>
+  {% endfor %}
+{% else %}
+  <div class="panel review-empty" data-testid="review-empty">
+    <h2>No pending reviews</h2>
+    <p class="muted">When the automation runs with <span class="mono">--hitl</span> or <span class="mono">ADT_HITL=1</span>, every stage and generated draft pauses here for approval. This page checks for new requests automatically.</p>
+  </div>
+{% endif %}
+
+{% if decided %}
+<section class="panel" data-testid="review-decided">
+  <div class="panel-head">
+    <h2>Recent decisions</h2>
+    <span class="muted small">{{ decided|length }} shown</span>
+  </div>
+  <div class="table-wrap">
+    <table class="table" data-testid="review-decided-table">
+      <thead>
+        <tr>
+          <th>Review</th>
+          <th>Action</th>
+          <th>Decision</th>
+          <th>Reviewer</th>
+          <th>Note</th>
+          <th>Decided</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for r in decided %}
+        <tr data-testid="review-decided-{{ r.id }}">
+          <td><span class="mono">{{ r.id }}</span><div class="muted small">{{ r.title }}</div></td>
+          <td>
+            <span class="review-kind review-kind-{{ r.kind }}">{{ 'Stage' if r.kind == 'stage' else 'Draft' }}</span>
+            <span class="small">{{ r.draft_name or r.stage }}</span>
+          </td>
+          <td>
+            <span class="pill review-pill-{{ r.status }}">{{ 'Approved' if r.status == 'approved' else 'Rejected' }}{% if r.edited %} (edited){% endif %}</span>
+          </td>
+          <td>{{ r.reviewer }}</td>
+          <td class="small">{{ r.note or '—' }}</td>
+          <td class="muted small">{{ fmt_time(r.decided_at) }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endif %}
+{% endblock %}
+
+{% block scripts %}
+{% if auto_refresh %}
+<script>
+(function () {
+  var reviewUrl = "{{ url_for('review_queue') }}";
+  var apiUrl = "{{ url_for('api_reviews') }}?status=pending";
+  if (window.history && window.history.replaceState) {
+    var params = new URLSearchParams(window.location.search);
+    params.delete("notice");
+    params.delete("error");
+    var qs = params.toString();
+    window.history.replaceState({}, "", window.location.pathname + (qs ? "?" + qs : ""));
+  }
+  function poll() {
+    fetch(apiUrl, { cache: "no-store" })
+      .then(function (resp) { return resp.json(); })
+      .then(function (data) {
+        if (data && data.reviews && data.reviews.length > 0) {
+          window.location.replace(reviewUrl + window.location.search);
+        } else {
+          window.setTimeout(poll, 1500);
+        }
+      })
+      .catch(function () { window.setTimeout(poll, 2500); });
+  }
+  window.setTimeout(poll, 800);
+})();
+</script>
+{% endif %}
+{% endblock %}

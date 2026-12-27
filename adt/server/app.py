@@ -45,6 +45,7 @@ def create_app(store: Store | None = None) -> Flask:
             "status_hint": STATUS_HINTS,
             "sex_options": SEX_OPTIONS,
             "fmt_time": fmt_time,
+            "pending_review_count": len(store.pending_reviews()),
         }
 
     def _get_or_404(reg: str):
@@ -219,10 +220,141 @@ def create_app(store: Store | None = None) -> Flask:
             warning=warning,
         )
 
+    # ------------------------------------------------------------ human review
+    def _render_review_page(
+        *,
+        notice: str = "",
+        error: str = "",
+        reviewer: str = "",
+        status: int = 200,
+    ):
+        reviews = store.list_reviews()
+        pending = [review for review in reviews if review["status"] == "pending"]
+        decided = [review for review in reversed(reviews) if review["status"] != "pending"][:12]
+        return (
+            render_template(
+                "review.html",
+                pending=pending,
+                decided=decided,
+                notice=notice,
+                error=error,
+                reviewer=reviewer,
+                auto_refresh=not pending,
+            ),
+            status,
+        )
+
+    @app.get("/review")
+    def review_queue():
+        return _render_review_page(
+            notice=(request.args.get("notice") or "").strip(),
+            error=(request.args.get("error") or "").strip(),
+            reviewer=(request.args.get("reviewer") or "").strip()[:80],
+        )
+
+    @app.post("/review/<review_id>/decision")
+    def review_decision(review_id: str):
+        reviewer_value = (request.form.get("reviewer") or "").strip()
+        kwargs: dict[str, Any] = {
+            "decision": request.form.get("decision", ""),
+            "reviewer": reviewer_value,
+            "note": request.form.get("note", ""),
+        }
+        if "edited_text" in request.form:
+            kwargs["edited_text"] = request.form.get("edited_text", "")
+        try:
+            review = store.decide_review(review_id, **kwargs)
+        except AdtError as exc:
+            return _render_review_page(
+                error=str(exc), reviewer=reviewer_value[:80], status=exc.status
+            )
+        if review["status"] == "approved":
+            notice = (
+                f"Review {review['id']} approved"
+                + (" with your edits" if review["edited"] else "")
+                + ". The automation will continue."
+            )
+        else:
+            notice = (
+                f"Review {review['id']} rejected. "
+                "The automation will stop before this step is submitted."
+            )
+        return redirect(url_for("review_queue", notice=notice, reviewer=reviewer_value[:80]))
+
     # ------------------------------------------------------------ JSON API
     @app.get("/health")
     def health():
         return jsonify({"status": "ok"})
+
+    @app.get("/api/reviews")
+    def api_reviews():
+        try:
+            reviews = store.list_reviews(request.args.get("status"))
+        except AdtError as exc:
+            return jsonify({"error": str(exc)}), exc.status
+        return jsonify({"reviews": reviews})
+
+    @app.post("/api/reviews")
+    def api_create_review():
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict):
+            return jsonify({"error": "Request body must be a JSON object."}), 400
+        allowed = {
+            "kind", "stage", "title", "summary", "fields",
+            "draft_name", "draft_source", "draft_text", "editable",
+        }
+        unknown = sorted(set(payload) - allowed)
+        if unknown:
+            return jsonify({"error": f"Unknown review field(s): {', '.join(unknown)}."}), 400
+        if "editable" in payload and not isinstance(payload["editable"], bool):
+            return jsonify({"error": "editable must be a boolean."}), 400
+        try:
+            review = store.request_review(
+                kind=payload.get("kind", ""),
+                stage=payload.get("stage", ""),
+                title=payload.get("title", ""),
+                summary=payload.get("summary", ""),
+                fields=payload.get("fields"),
+                draft_name=payload.get("draft_name", ""),
+                draft_source=payload.get("draft_source", ""),
+                draft_text=payload.get("draft_text", ""),
+                editable=bool(payload.get("editable", False)),
+            )
+        except AdtError as exc:
+            return jsonify({"error": str(exc)}), exc.status
+        return jsonify(review), 201
+
+    @app.get("/api/reviews/<review_id>")
+    def api_review(review_id: str):
+        try:
+            review = store.get_review(review_id)
+        except AdtError as exc:
+            return jsonify({"error": str(exc)}), exc.status
+        return jsonify(review)
+
+    @app.post("/api/reviews/<review_id>/decision")
+    def api_decide_review(review_id: str):
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict):
+            return jsonify({"error": "Request body must be a JSON object."}), 400
+        allowed = {"decision", "reviewer", "note", "edited_text"}
+        unknown = sorted(set(payload) - allowed)
+        if unknown:
+            return jsonify({"error": f"Unknown decision field(s): {', '.join(unknown)}."}), 400
+        for key in ("decision", "reviewer", "note"):
+            if key in payload and payload[key] is not None and not isinstance(payload[key], str):
+                return jsonify({"error": f"{key} must be a string."}), 400
+        try:
+            review = store.decide_review(
+                review_id,
+                decision=payload.get("decision", ""),
+                reviewer=payload.get("reviewer") or "",
+                note=payload.get("note") or "",
+                edited_text=payload.get("edited_text") if "edited_text" in payload else None,
+            )
+        except AdtError as exc:
+            return jsonify({"error": str(exc)}), exc.status
+        return jsonify(review)
 
     @app.get("/api/beds")
     def api_beds():

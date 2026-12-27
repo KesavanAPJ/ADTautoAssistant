@@ -1,8 +1,10 @@
 """In-memory hospital state with deterministic ADT validation rules."""
 from __future__ import annotations
 
+import copy
+import threading
 from datetime import date, datetime
-from typing import Any
+from typing import Any, Mapping
 
 from adt.models import AdtError, PatientRecord, SEX_OPTIONS, now_iso
 
@@ -83,6 +85,9 @@ class Store:
         self.patients: dict[str, PatientRecord] = {}
         self._by_mrn: dict[str, str] = {}
         self._seq = 0
+        self.reviews: dict[str, dict[str, Any]] = {}
+        self._review_seq = 0
+        self._lock = threading.RLock()
 
     # ------------------------------------------------------------------ reads
     def _next_seq(self) -> int:
@@ -356,3 +361,177 @@ class Store:
             f"Discharged from {patient.department} bed {patient.bed}; bed released",
         )
         return patient
+
+    # ------------------------------------------------------------- human review
+    def _review_copy(self, review: dict[str, Any]) -> dict[str, Any]:
+        return copy.deepcopy(review)
+
+    def request_review(
+        self,
+        *,
+        kind: str,
+        stage: str = "",
+        title: str = "",
+        summary: str = "",
+        fields: Any = None,
+        draft_name: str = "",
+        draft_source: str = "",
+        draft_text: str = "",
+        editable: bool = False,
+    ) -> dict[str, Any]:
+        """Queue a pending human review (stage submission or drafted document)."""
+        kind_text = str(kind or "").strip().lower()
+        if kind_text not in ("stage", "draft"):
+            raise AdtError("Review kind must be 'stage' or 'draft'.", 400)
+        stage_text = str(stage or "").strip()
+        if not stage_text:
+            raise AdtError("Review stage is required.", 400)
+        if len(stage_text) > 40:
+            raise AdtError("Review stage is too long (max 40 characters).", 400)
+        title_text = str(title or "").strip()
+        if not title_text:
+            raise AdtError("Review title is required.", 400)
+        if len(title_text) > 200:
+            raise AdtError("Review title is too long (max 200 characters).", 400)
+        summary_text = str(summary or "").strip()
+        if len(summary_text) > 500:
+            raise AdtError("Review summary is too long (max 500 characters).", 400)
+        draft_name_text = str(draft_name or "").strip()
+        if len(draft_name_text) > 80:
+            raise AdtError("Review draft name is too long (max 80 characters).", 400)
+        draft_source_text = str(draft_source or "").strip()
+        if len(draft_source_text) > 40:
+            raise AdtError("Review draft source is too long (max 40 characters).", 400)
+        draft_text_value = "" if draft_text is None else str(draft_text)
+        if kind_text == "draft" and not draft_text_value.strip():
+            raise AdtError("Review draft text is required for draft reviews.", 400)
+        if len(draft_text_value) > 12000:
+            raise AdtError("Review draft text is too long (max 12000 characters).", 400)
+
+        preview: list[dict[str, str]] = []
+        if fields is not None:
+            if isinstance(fields, Mapping):
+                raw_items: list[Any] = [{"label": key, "value": value} for key, value in fields.items()]
+            elif isinstance(fields, list):
+                raw_items = fields
+            else:
+                raise AdtError(
+                    "Review fields must be a mapping or a list of {label, value} objects.", 400
+                )
+            for item in raw_items:
+                if not isinstance(item, Mapping) or "label" not in item:
+                    raise AdtError(
+                        "Review fields must be a mapping or a list of {label, value} objects.", 400
+                    )
+                label = str(item.get("label") or "").strip()
+                value = "" if item.get("value") is None else str(item.get("value"))
+                if not label:
+                    raise AdtError("Review field labels cannot be blank.", 400)
+                if len(label) > 120:
+                    raise AdtError("Review field label is too long (max 120 characters).", 400)
+                if len(value) > 8000:
+                    raise AdtError("Review field value is too long (max 8000 characters).", 400)
+                preview.append({"label": label, "value": value})
+
+        with self._lock:
+            self._review_seq += 1
+            review_id = f"REV-{self._review_seq:04d}"
+            review: dict[str, Any] = {
+                "id": review_id,
+                "kind": kind_text,
+                "stage": stage_text,
+                "title": title_text,
+                "summary": summary_text,
+                "fields": preview,
+                "draft_name": draft_name_text,
+                "draft_source": draft_source_text,
+                "draft_text": draft_text_value if kind_text == "draft" else "",
+                "editable": bool(editable) if kind_text == "draft" else False,
+                "status": "pending",
+                "reviewer": "",
+                "note": "",
+                "edited": False,
+                "final_text": "",
+                "created_at": now_iso(),
+                "decided_at": None,
+            }
+            self.reviews[review_id] = review
+            return self._review_copy(review)
+
+    def get_review(self, review_id: str) -> dict[str, Any]:
+        key = str(review_id or "").strip().upper()
+        with self._lock:
+            review = self.reviews.get(key)
+            if review is None:
+                raise AdtError(f"Review {key or review_id} was not found.", 404)
+            return self._review_copy(review)
+
+    def list_reviews(self, status: str | None = None) -> list[dict[str, Any]]:
+        with self._lock:
+            if status is None:
+                reviews = list(self.reviews.values())
+            else:
+                wanted = str(status).strip().lower()
+                if wanted not in ("pending", "approved", "rejected"):
+                    raise AdtError("Review status must be 'pending', 'approved', or 'rejected'.", 400)
+                reviews = [review for review in self.reviews.values() if review["status"] == wanted]
+            return [self._review_copy(review) for review in reviews]
+
+    def pending_reviews(self) -> list[dict[str, Any]]:
+        return self.list_reviews("pending")
+
+    def decide_review(
+        self,
+        review_id: str,
+        *,
+        decision: str,
+        reviewer: str = "",
+        note: str = "",
+        edited_text: str | None = None,
+    ) -> dict[str, Any]:
+        """Approve or reject a pending review; drafts may carry edited text."""
+        key = str(review_id or "").strip().upper()
+        verdict = str(decision or "").strip().lower()
+        if verdict not in ("approved", "rejected"):
+            raise AdtError("Decision must be 'approved' or 'rejected'.", 400)
+        reviewer_text = str(reviewer or "").strip()
+        if len(reviewer_text) > 80:
+            raise AdtError("Reviewer name is too long (max 80 characters).", 400)
+        if not reviewer_text:
+            reviewer_text = "Reviewer"
+        note_text = str(note or "").strip()
+        if len(note_text) > 500:
+            raise AdtError("Review note is too long (max 500 characters).", 400)
+        if edited_text is not None and not isinstance(edited_text, str):
+            raise AdtError("edited_text must be a string.", 400)
+
+        with self._lock:
+            review = self.reviews.get(key)
+            if review is None:
+                raise AdtError(f"Review {key or review_id} was not found.", 404)
+            if review["status"] != "pending":
+                raise AdtError(f"Review {key} has already been decided.", 409)
+
+            final_text = ""
+            edited = False
+            if verdict == "approved" and review["kind"] == "draft":
+                if edited_text is not None:
+                    candidate = edited_text.strip()
+                    if not candidate:
+                        raise AdtError("Approved draft text cannot be empty.", 400)
+                    final_text = candidate
+                    edited = candidate != review["draft_text"].strip()
+                else:
+                    final_text = review["draft_text"].strip()
+
+            review.update(
+                {
+                    "status": verdict,
+                    "reviewer": reviewer_text,
+                    "note": note_text,
+                    "edited": edited,
+                    "final_text": final_text,
+                    "decided_at": now_iso(),
+                }
+            )
+            return self._review_copy(review)

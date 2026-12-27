@@ -39,6 +39,9 @@ def clean_env(monkeypatch):
         "ADT_SCENARIOS_DIR",
         "ADT_DEMO_PORT",
         "ADT_SLOW_SECONDS",
+        "ADT_HITL",
+        "ADT_HITL_TIMEOUT_S",
+        "ADT_REVIEWER",
     ):
         monkeypatch.delenv(name, raising=False)
     return monkeypatch
@@ -703,3 +706,237 @@ def test_resolve_browser_args_includes_delay_ms(clean_env, scenarios):
     prepared = cli._resolve_browser_args(parse("ask", "assess Priya Sharma", "--offline", "--headed"))
     assert prepared["delay_ms"] == 250
     assert prepared["plan"].workflow == "assess"
+
+
+# --------------------------------------------------------------- HITL (--hitl)
+
+
+def test_parser_hitl_flags_defaults_toggles_and_timeout():
+    for argv in (("demo",), ("run",), ("ask", "admit Priya Sharma")):
+        args = parse(*argv)
+        assert args.hitl is None
+        assert args.hitl_timeout is None
+
+    assert parse("demo", "--offline", "--hitl").hitl is True
+    assert parse("run", "--offline", "--no-hitl").hitl is False
+    asked = parse("ask", "admit Priya Sharma", "--offline", "--hitl", "--hitl-timeout", "30")
+    assert asked.hitl is True and asked.hitl_timeout == 30.0
+    assert parse("demo", "--offline", "--hitl-timeout", "0").hitl_timeout == 0.0
+    assert parse("demo", "--offline", "--hitl-timeout", "12.5").hitl_timeout == 12.5
+
+
+@pytest.mark.parametrize(
+    ("env_value", "argv", "expected"),
+    [
+        (None, ["demo", "--offline"], False),
+        ("", ["demo", "--offline"], False),
+        ("1", ["demo", "--offline"], True),
+        ("true", ["demo", "--offline"], True),
+        (" TRUE ", ["demo", "--offline"], True),
+        ("t", ["demo", "--offline"], True),
+        ("yes", ["demo", "--offline"], True),
+        ("y", ["demo", "--offline"], True),
+        ("on", ["demo", "--offline"], True),
+        ("0", ["demo", "--offline"], False),
+        ("false", ["demo", "--offline"], False),
+        ("no", ["demo", "--offline"], False),
+        ("n", ["demo", "--offline"], False),
+        ("off", ["demo", "--offline"], False),
+        ("f", ["demo", "--offline"], False),
+        ("1", ["demo", "--offline", "--no-hitl"], False),
+        ("0", ["demo", "--offline", "--hitl"], True),
+        # An explicit flag wins over the environment, even if the env value is invalid.
+        ("maybe", ["demo", "--offline", "--hitl"], True),
+        ("maybe", ["demo", "--offline", "--no-hitl"], False),
+    ],
+)
+def test_hitl_enabled_env_values_and_flag_precedence(clean_env, env_value, argv, expected):
+    if env_value is not None:
+        clean_env.setenv("ADT_HITL", env_value)
+    assert cli._hitl_enabled(parse(*argv)) is expected
+
+
+@pytest.mark.parametrize("bad", ["maybe", "2", "enabled", "truthy"])
+def test_hitl_enabled_rejects_invalid_env_value(clean_env, bad):
+    clean_env.setenv("ADT_HITL", bad)
+    with pytest.raises(cli.CliError) as excinfo:
+        cli._hitl_enabled(parse("demo", "--offline"))
+    assert str(excinfo.value) == (
+        "ADT_HITL must be a boolean value (1/0, true/false, yes/no, on/off)."
+    )
+
+
+@pytest.mark.parametrize(
+    ("env_value", "flag_value", "expected"),
+    [
+        (None, None, 900.0),
+        ("", None, 900.0),
+        ("   ", None, 900.0),
+        ("30", None, 30.0),
+        ("0", None, 0.0),
+        ("0.5", None, 0.5),
+        ("30", 12.5, 12.5),
+        ("30", 0.0, 0.0),
+        # The explicit flag wins even when the environment value is invalid.
+        ("bogus", 5.0, 5.0),
+        ("-2", 5.0, 5.0),
+    ],
+)
+def test_hitl_timeout_env_values_and_flag_precedence(
+    clean_env, env_value, flag_value, expected
+):
+    if env_value is not None:
+        clean_env.setenv("ADT_HITL_TIMEOUT_S", env_value)
+    argv = ["demo", "--offline"]
+    if flag_value is not None:
+        argv += ["--hitl-timeout", str(flag_value)]
+    assert cli._hitl_timeout_s(parse(*argv)) == expected
+
+
+@pytest.mark.parametrize("bad", ["abc", "-1", "-0.1", "nan", "inf", "-inf", "1,5"])
+def test_hitl_timeout_rejects_invalid_env_value(clean_env, bad):
+    clean_env.setenv("ADT_HITL_TIMEOUT_S", bad)
+    with pytest.raises(cli.CliError) as excinfo:
+        cli._hitl_timeout_s(parse("demo", "--offline"))
+    assert str(excinfo.value) == (
+        "ADT_HITL_TIMEOUT_S must be a number of seconds, zero or greater."
+    )
+
+
+@pytest.mark.parametrize("bad", ["-1", "-0.1", "nan", "inf", "-inf"])
+def test_hitl_timeout_rejects_invalid_flag_value(clean_env, bad):
+    args = parse("demo", "--offline", f"--hitl-timeout={bad}")
+    with pytest.raises(cli.CliError) as excinfo:
+        cli._hitl_timeout_s(args)
+    assert str(excinfo.value) == (
+        "--hitl-timeout must be a number of seconds, zero or greater."
+    )
+
+
+def test_reviewer_name_env_trim_default_and_max_length(clean_env):
+    assert cli._reviewer_name() == ""
+    clean_env.setenv("ADT_REVIEWER", "  Dr. Anita Rao  ")
+    assert cli._reviewer_name() == "Dr. Anita Rao"
+    clean_env.setenv("ADT_REVIEWER", "   ")
+    assert cli._reviewer_name() == ""
+    clean_env.setenv("ADT_REVIEWER", "x" * 80)
+    assert cli._reviewer_name() == "x" * 80
+    clean_env.setenv("ADT_REVIEWER", "x" * 81)
+    with pytest.raises(cli.CliError) as excinfo:
+        cli._reviewer_name()
+    assert str(excinfo.value) == "ADT_REVIEWER is too long (max 80 characters)."
+
+
+def test_review_url_encodes_reviewer_query():
+    assert cli._review_url("http://127.0.0.1:4310") == "http://127.0.0.1:4310/review"
+    assert cli._review_url("http://127.0.0.1:4310/") == "http://127.0.0.1:4310/review"
+    assert cli._review_url("http://127.0.0.1:4310", "Dr. Rao") == (
+        "http://127.0.0.1:4310/review?reviewer=Dr.+Rao"
+    )
+    assert cli._review_url("http://127.0.0.1:4310/", "A&B C") == (
+        "http://127.0.0.1:4310/review?reviewer=A%26B+C"
+    )
+
+
+def test_resolve_browser_args_reads_hitl_env_and_flags(clean_env, capsys):
+    default = cli._resolve_browser_args(parse("demo", "--offline"))
+    assert default["hitl"] is False
+    assert default["hitl_timeout_s"] == 900.0
+    assert default["reviewer"] == ""
+
+    clean_env.setenv("ADT_HITL", "yes")
+    clean_env.setenv("ADT_HITL_TIMEOUT_S", "12.5")
+    clean_env.setenv("ADT_REVIEWER", "Dr. Rao")
+    prepared = cli._resolve_browser_args(parse("run", "--offline"))
+    assert prepared["hitl"] is True
+    assert prepared["hitl_timeout_s"] == 12.5
+    assert prepared["reviewer"] == "Dr. Rao"
+
+    overridden = cli._resolve_browser_args(
+        parse("run", "--offline", "--no-hitl", "--hitl-timeout", "0.5")
+    )
+    assert overridden["hitl"] is False
+    assert overridden["hitl_timeout_s"] == 0.5
+    assert overridden["reviewer"] == "Dr. Rao"
+
+    asked = cli._resolve_browser_args(
+        parse("ask", "admit Priya Sharma bed=ED-3", "--offline", "--hitl")
+    )
+    assert asked["hitl"] is True and asked["hitl_timeout_s"] == 12.5
+    assert asked["reviewer"] == "Dr. Rao"
+    assert asked["plan"] is not None and asked["plan"].workflow == "admit"
+    assert "Ask         : admit Priya Sharma bed=ED-3" in capsys.readouterr().out
+
+
+def test_resolve_browser_args_rejects_invalid_hitl_settings_before_plan(clean_env, capsys):
+    cases = [
+        ({"ADT_HITL": "maybe"}, "ADT_HITL must be a boolean value (1/0, true/false, yes/no, on/off)."),
+        (
+            {"ADT_HITL": "1", "ADT_HITL_TIMEOUT_S": "abc"},
+            "ADT_HITL_TIMEOUT_S must be a number of seconds, zero or greater.",
+        ),
+        (
+            {"ADT_HITL": "1", "ADT_HITL_TIMEOUT_S": "-2"},
+            "ADT_HITL_TIMEOUT_S must be a number of seconds, zero or greater.",
+        ),
+        (
+            {"ADT_HITL": "1", "ADT_REVIEWER": "x" * 81},
+            "ADT_REVIEWER is too long (max 80 characters).",
+        ),
+    ]
+    for extra, message in cases:
+        for name in ("ADT_HITL", "ADT_HITL_TIMEOUT_S", "ADT_REVIEWER"):
+            clean_env.delenv(name, raising=False)
+        for name, value in extra.items():
+            clean_env.setenv(name, value)
+
+        with pytest.raises(cli.CliError) as excinfo:
+            cli._resolve_browser_args(parse("demo", "--offline"))
+        assert str(excinfo.value) == message
+
+        # For ask, the invalid config fails before the plan is printed.
+        with pytest.raises(cli.CliError) as excinfo:
+            cli._resolve_browser_args(
+                parse("ask", "admit Priya Sharma bed=ED-3", "--offline")
+            )
+        assert str(excinfo.value) == message
+    assert capsys.readouterr().out == ""
+
+
+def test_print_result_includes_reviews_block_when_present(capsys):
+    result = make_result(
+        reviews=[
+            {
+                "id": "REV-0001", "kind": "stage", "stage": "admit", "target": "admit",
+                "decision": "approved", "reviewer": "Dr. Rao", "note": "Looks good", "edited": False,
+            },
+            {
+                "id": "REV-0002", "kind": "draft", "stage": "transfer", "target": "handoff_note",
+                "decision": "approved", "reviewer": "Dr. Rao", "note": "", "edited": True,
+            },
+            {
+                "id": "REV-0003", "kind": "draft", "stage": "discharge", "target": "summary",
+                "decision": "rejected", "reviewer": "Reviewer", "note": "Too short", "edited": False,
+            },
+            {
+                "id": "REV-0004", "kind": "stage", "stage": "discharge", "target": "discharge",
+                "decision": "approved", "reviewer": "", "note": "", "edited": False,
+            },
+        ]
+    )
+    cli._print_result(result, verbose=False)
+    out = capsys.readouterr().out
+    assert "Drafts (1)" in out
+    assert "Reviews (4)" in out
+    assert "  1. [REV-0001] stage:admit — approved by Dr. Rao — Looks good" in out
+    assert "  2. [REV-0002] draft:handoff_note — approved by Dr. Rao (edited)" in out
+    assert "  3. [REV-0003] draft:summary — rejected — Too short" in out
+    assert "  4. [REV-0004] stage:discharge — approved by Reviewer" in out
+    assert out.index("Drafts (1)") < out.index("Reviews (4)") < out.index("Selector heals: none")
+
+
+def test_print_result_omits_reviews_block_when_no_reviews(capsys):
+    cli._print_result(make_result(), verbose=False)
+    out = capsys.readouterr().out
+    assert "Reviews (" not in out
+    assert "Drafts (1)" in out and "Selector heals: none" in out

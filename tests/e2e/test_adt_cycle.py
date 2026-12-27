@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from datetime import date
 
 import pytest
@@ -17,7 +18,7 @@ from adt.automation import selectors as sel
 from adt.llm.gemini import GeminiClient, LlmConfig
 from adt.llm.planner import plan_command
 from adt.models import Scenario
-from tests.support import FakeLLM
+from tests.support import FakeLLM, ReviewResponder, api_json
 
 # --------------------------------------------------------------- document fakes
 
@@ -833,3 +834,451 @@ def test_driver_delay_paces_actions_only_when_configured(live_server, page, offl
     assert sleeps == [0.05, 0.05]
     assert page.locator("#first_name").input_value() == "Slow"
     assert page.locator("#bed").input_value() == "GW-1"
+
+
+# ============================================================ human-in-the-loop
+
+EDITED_HANDOFF_TEXT = (
+    "SITUATION: John Doe (GW-2) requires ICU transfer for rising oxygen needs. "
+    "ASSESSMENT: Pneumonia with right lower lobe consolidation. "
+    "RECOMMENDATION: Continue IV antibiotics and hourly SpO2 monitoring."
+)
+EDITED_SUMMARY_TEXT = (
+    "Discharge summary: John Doe was admitted with community-acquired pneumonia, "
+    "improved on intravenous antibiotics and ICU monitoring, and is discharged home "
+    "in stable condition with respiratory clinic follow-up in one week."
+)
+
+
+def api_stage_review(base_url: str, **overrides):
+    payload = {
+        "kind": "stage",
+        "stage": "admit",
+        "title": "Approve admission",
+        "summary": "Submit the admission form for John Doe to bed GW-2.",
+        "fields": {"Patient": "John Doe", "Assigned bed": "GW-2"},
+    }
+    payload.update(overrides)
+    status, review = api_json(base_url, "POST", "/api/reviews", payload)
+    assert status == 201, review
+    return review
+
+
+def api_draft_review(base_url: str, **overrides):
+    payload = {
+        "kind": "draft",
+        "stage": "discharge",
+        "title": "Review drafted discharge summary",
+        "summary": "Draft generated from the recorded chart facts.",
+        "draft_name": "summary",
+        "draft_source": "template",
+        "draft_text": "Original drafted discharge summary.",
+        "editable": True,
+    }
+    payload.update(overrides)
+    status, review = api_json(base_url, "POST", "/api/reviews", payload)
+    assert status == 201, review
+    return review
+
+
+def test_hitl_offline_full_cycle_reviews_stages_and_drafts_with_edits(
+    live_server, scenarios, page, offline_client
+):
+    edits = {"handoff_note": EDITED_HANDOFF_TEXT, "summary": EDITED_SUMMARY_TEXT}
+
+    def decide(review):
+        if review["kind"] == "draft":
+            payload = {"decision": "approved", "reviewer": "Dr. Rao"}
+            name = review["draft_name"]
+            if name in edits:
+                payload["edited_text"] = edits[name]
+                payload["note"] = "Edited for clarity"
+            elif name == "education_note":
+                payload["note"] = "Readability checked"
+            return payload
+        return {"decision": "approved", "reviewer": "Dr. Rao", "note": "Chart checked"}
+
+    notified = []
+    responder = ReviewResponder(live_server.base_url, decide, interval=0.02)
+    with responder:
+        runner = AdtRunner(
+            page,
+            live_server.base_url,
+            offline_client,
+            timeout_ms=6000,
+            hitl=True,
+            review_timeout_s=15,
+            review_poll_ms=25,
+            on_review=notified.append,
+        )
+        result = runner.run_scenario(scenarios["john-doe"])
+
+    assert responder.errors == []
+    all_ids = [f"REV-{index:04d}" for index in range(1, 9)]
+    assert [review["id"] for review in responder.seen] == all_ids
+    assert [review["id"] for review in notified] == all_ids
+    assert [review["status"] for review in responder.decisions] == ["approved"] * 8
+
+    expected = [
+        ("stage", "admit", "admit", "Approve admission"),
+        ("stage", "assess", "assess", "Approve assessment"),
+        ("stage", "care", "care", "Approve care round 1"),
+        ("draft", "transfer", "handoff_note", "Review drafted handoff note"),
+        ("stage", "transfer", "transfer", "Approve transfer"),
+        ("draft", "discharge", "summary", "Review drafted discharge summary"),
+        ("draft", "discharge", "education_note", "Review drafted patient education"),
+        ("stage", "discharge", "discharge", "Approve discharge"),
+    ]
+    assert [
+        (review["kind"], review["stage"], review["target"], review["title"])
+        for review in result.reviews
+    ] == expected
+    assert [review["id"] for review in result.reviews] == all_ids
+    assert [review["decision"] for review in result.reviews] == ["approved"] * 8
+    assert [review["reviewer"] for review in result.reviews] == ["Dr. Rao"] * 8
+    assert [review["edited"] for review in result.reviews] == [
+        False, False, False, True, False, True, False, False
+    ]
+    assert [review["note"] for review in result.reviews] == [
+        "Chart checked",
+        "Chart checked",
+        "Chart checked",
+        "Edited for clarity",
+        "Chart checked",
+        "Edited for clarity",
+        "Readability checked",
+        "Chart checked",
+    ]
+    assert all(review["decided_at"] for review in result.reviews)
+    assert result.to_dict()["reviews"] == result.reviews
+
+    # Approved draft edits replace the template text while keeping its source.
+    assert [draft["name"] for draft in result.drafts] == ["handoff_note", "summary", "education_note"]
+    assert all(draft["source"] == "template" for draft in result.drafts)
+    handoff_text, summary_text, education_text = [draft["text"] for draft in result.drafts]
+    assert handoff_text == EDITED_HANDOFF_TEXT
+    assert summary_text == EDITED_SUMMARY_TEXT
+    assert education_text.startswith("Going home: instructions for John Doe.")
+    reg = result.registration_number
+    assert result.steps[3]["detail"] == (
+        f"Transferred {reg} from General Ward bed GW-2 to ICU bed ICU-1; handoff note template."
+    )
+    assert result.steps[4]["detail"] == (
+        f"Discharged {reg} from ICU bed ICU-1; bed released; "
+        "documentation source manual (summary: template, education: template)."
+    )
+
+    rec = result.record
+    assert rec["status"] == "discharged" and rec["bed"] == "ICU-1" and rec["department"] == "ICU"
+    assert rec["transfers"][0]["handoff_note"] == EDITED_HANDOFF_TEXT
+    assert rec["transfers"][0]["handoff_note"] == handoff_text
+    assert rec["discharge"]["summary"] == EDITED_SUMMARY_TEXT
+    assert rec["discharge"]["education_note"] == education_text
+    assert rec["discharge"]["documentation_source"] == "manual"
+
+    # The browser shows the edited documents that were actually submitted.
+    chart_text = page.locator("main").inner_text()
+    assert EDITED_SUMMARY_TEXT in chart_text
+    assert education_text in chart_text
+    assert "Documentation: Manual entry" in chart_text
+
+    # Server-side review history holds the originals next to the approved text.
+    store = live_server.store
+    assert store.pending_reviews() == []
+    handoff_review = store.get_review("REV-0004")
+    assert handoff_review["kind"] == "draft" and handoff_review["draft_name"] == "handoff_note"
+    assert handoff_review["status"] == "approved" and handoff_review["edited"] is True
+    assert handoff_review["draft_text"] != EDITED_HANDOFF_TEXT
+    assert handoff_review["draft_text"].startswith("SITUATION: John Doe")
+    assert handoff_review["final_text"] == EDITED_HANDOFF_TEXT
+    assert handoff_review["reviewer"] == "Dr. Rao" and handoff_review["note"] == "Edited for clarity"
+    summary_review = store.get_review("REV-0006")
+    assert summary_review["edited"] is True and summary_review["final_text"] == EDITED_SUMMARY_TEXT
+    education_review = store.get_review("REV-0007")
+    assert education_review["edited"] is False
+    assert education_review["final_text"] == education_text == education_review["draft_text"]
+    stage_review = store.get_review("REV-0001")
+    assert stage_review["kind"] == "stage" and stage_review["final_text"] == ""
+    assert "Patient" in {field["label"] for field in stage_review["fields"]}
+
+
+def test_hitl_review_page_ui_approves_edits_and_rejects_requests(live_server, page):
+    base_url = live_server.base_url
+    store = live_server.store
+
+    # 1) Approve a stage request on the web review page.
+    stage = api_stage_review(base_url)
+    page.goto(f"{base_url}/review?reviewer=Dr.%20Rao", wait_until="domcontentloaded")
+    card = page.locator(f'[data-testid="review-card-{stage["id"]}"]')
+    assert card.count() == 1 and card.is_visible()
+    assert page.locator('[data-testid="nav-review-count"]').inner_text().strip() == "1"
+    fields_text = page.locator(f'[data-testid="review-fields-{stage["id"]}"]').inner_text()
+    assert "Patient" in fields_text and "John Doe" in fields_text
+    assert "Assigned bed" in fields_text and "GW-2" in fields_text
+    reviewer_input = page.locator(f'[data-testid="review-reviewer-{stage["id"]}"]')
+    assert reviewer_input.input_value() == "Dr. Rao"
+    assert page.locator(f'[data-testid="review-text-{stage["id"]}"]').count() == 0
+    page.locator(f'[data-testid="review-note-{stage["id"]}"]').fill("Verified against chart")
+    page.locator(f'[data-testid="review-approve-{stage["id"]}"]').click()
+
+    notice = page.locator('[data-testid="notice-banner"]')
+    notice.wait_for(state="visible")
+    assert notice.inner_text().strip() == (
+        f"Review {stage['id']} approved. The automation will continue."
+    )
+    stored = store.get_review(stage["id"])
+    assert stored["status"] == "approved" and stored["reviewer"] == "Dr. Rao"
+    assert stored["note"] == "Verified against chart" and stored["edited"] is False
+    decided_row = page.locator(f'[data-testid="review-decided-{stage["id"]}"]')
+    assert decided_row.count() == 1
+    row_text = decided_row.inner_text()
+    assert "Approved" in row_text and "Dr. Rao" in row_text and "Verified against chart" in row_text
+    assert page.locator('[data-testid="review-empty"]').count() == 1
+    assert page.locator('[data-testid="nav-review-count"]').count() == 0
+
+    # 2) Edit a drafted document in the textarea and approve the edits.
+    draft = api_draft_review(base_url)
+    page.goto(f"{base_url}/review?reviewer=Dr.%20Rao", wait_until="domcontentloaded")
+    textarea = page.locator(f'[data-testid="review-text-{draft["id"]}"]')
+    assert textarea.input_value() == "Original drafted discharge summary."
+    assert page.locator(f'[data-testid="review-reviewer-{draft["id"]}"]').input_value() == "Dr. Rao"
+    assert "Draft source: template" in page.locator(f'[data-testid="review-card-{draft["id"]}"]').inner_text()
+    textarea.fill("Edited discharge summary approved in the browser.")
+    page.locator(f'[data-testid="review-note-{draft["id"]}"]').fill("Clarified follow-up wording")
+    page.locator(f'[data-testid="review-approve-{draft["id"]}"]').click()
+
+    notice = page.locator('[data-testid="notice-banner"]')
+    notice.wait_for(state="visible")
+    assert notice.inner_text().strip() == (
+        f"Review {draft['id']} approved with your edits. The automation will continue."
+    )
+    stored = store.get_review(draft["id"])
+    assert stored["status"] == "approved" and stored["edited"] is True
+    assert stored["final_text"] == "Edited discharge summary approved in the browser."
+    assert stored["draft_text"] == "Original drafted discharge summary."
+    assert stored["reviewer"] == "Dr. Rao" and stored["note"] == "Clarified follow-up wording"
+    draft_row = page.locator(f'[data-testid="review-decided-{draft["id"]}"]')
+    draft_row_text = draft_row.inner_text()
+    assert "Approved (edited)" in draft_row_text
+    assert "Clarified follow-up wording" in draft_row_text
+    assert "Original drafted discharge summary." not in draft_row_text
+    # Recent decisions keep the earlier approval below the newest one.
+    assert page.locator('[data-testid="review-decided-REV-0001"]').count() == 1
+
+    # 3) Reject a request; any text typed in its draft is discarded.
+    rejected = api_draft_review(
+        base_url,
+        stage="transfer",
+        title="Review drafted handoff note",
+        draft_name="handoff_note",
+        draft_text="Original handoff draft for rejection.",
+    )
+    page.goto(f"{base_url}/review?reviewer=Dr.%20Rao", wait_until="domcontentloaded")
+    page.locator(f'[data-testid="review-text-{rejected["id"]}"]').fill("Unsubmitted text change")
+    page.locator(f'[data-testid="review-note-{rejected["id"]}"]').fill("Needs attending review")
+    page.locator(f'[data-testid="review-reject-{rejected["id"]}"]').click()
+
+    notice = page.locator('[data-testid="notice-banner"]')
+    notice.wait_for(state="visible")
+    assert notice.inner_text().strip() == (
+        f"Review {rejected['id']} rejected. The automation will stop before this step is submitted."
+    )
+    stored = store.get_review(rejected["id"])
+    assert stored["status"] == "rejected" and stored["reviewer"] == "Dr. Rao"
+    assert stored["note"] == "Needs attending review"
+    assert stored["final_text"] == "" and stored["edited"] is False
+    assert stored["draft_text"] == "Original handoff draft for rejection."
+    rejected_row = page.locator(f'[data-testid="review-decided-{rejected["id"]}"]')
+    assert "Rejected" in rejected_row.inner_text()
+    assert "Needs attending review" in rejected_row.inner_text()
+    assert store.pending_reviews() == []
+    assert page.locator('[data-testid="review-empty"]').count() == 1
+
+
+def test_hitl_review_page_polls_for_new_requests(live_server, page):
+    page.goto(f"{live_server.base_url}/review", wait_until="domcontentloaded")
+    assert page.locator('[data-testid="review-empty"]').count() == 1
+
+    created = api_draft_review(live_server.base_url)
+    card = page.locator(f'[data-testid="review-card-{created["id"]}"]')
+    card.wait_for(state="visible", timeout=8000)
+    card_text = card.inner_text()
+    assert "Review drafted discharge summary" in card_text
+    assert created["id"] in card_text and "Draft" in card_text
+    assert "Draft source: template" in card_text
+    textarea = page.locator(f'[data-testid="review-text-{created["id"]}"]')
+    assert textarea.input_value() == "Original drafted discharge summary."
+    assert page.locator('[data-testid="review-empty"]').count() == 0
+
+
+def test_hitl_stage_rejection_stops_before_submit(live_server, scenarios, page, offline_client):
+    responder = ReviewResponder(
+        live_server.base_url,
+        lambda review: {
+            "decision": "rejected",
+            "reviewer": "Dr. Rao",
+            "note": "Consent not verified",
+        },
+    )
+    with responder:
+        runner = AdtRunner(
+            page,
+            live_server.base_url,
+            offline_client,
+            timeout_ms=6000,
+            hitl=True,
+            review_timeout_s=15,
+            review_poll_ms=25,
+        )
+        with pytest.raises(RunnerError) as excinfo:
+            runner.run_scenario(scenarios["john-doe"], through="admit")
+
+    assert str(excinfo.value) == (
+        "Human review rejected at Approve admission (admit) (REV-0001): Consent not verified"
+    )
+    assert [error for error in responder.errors if not error.startswith("poll:")] == []
+
+    # Nothing was submitted: no patient record, bed GW-2 still free.
+    store = live_server.store
+    assert store.patients == {}
+    stats = store.stats()
+    assert stats["occupied"] == 0 and stats["available"] == 12 and stats["inpatients"] == 0
+    beds = {bed["id"]: bed for bed in store.list_beds()}
+    assert beds["GW-2"]["status"] == "available" and beds["GW-2"]["patient_reg"] is None
+
+    stored = store.get_review("REV-0001")
+    assert stored["status"] == "rejected" and stored["reviewer"] == "Dr. Rao"
+    assert stored["note"] == "Consent not verified" and stored["final_text"] == ""
+    assert [review["id"] for review in store.list_reviews()] == ["REV-0001"]
+    assert runner.reviews == [
+        {
+            "id": "REV-0001",
+            "kind": "stage",
+            "stage": "admit",
+            "target": "admit",
+            "title": "Approve admission",
+            "decision": "rejected",
+            "reviewer": "Dr. Rao",
+            "note": "Consent not verified",
+            "edited": False,
+            "decided_at": stored["decided_at"],
+        }
+    ]
+
+    # The browser is still on the filled admission form; the submit button was never clicked.
+    assert page.url == f"{live_server.base_url}/patients/new"
+    assert runner.driver.text_if_visible(sel.ERROR_BANNER) == ""
+    assert page.locator(sel.field("first_name").selector).input_value() == "John"
+    assert page.locator(sel.field("bed").selector).input_value() == "GW-2"
+
+
+def test_hitl_draft_rejection_stops_before_transfer_is_submitted(
+    live_server, scenarios, page, offline_client
+):
+    def decide(review):
+        if review["kind"] == "draft" and review["draft_name"] == "handoff_note":
+            return {"decision": "rejected", "reviewer": "Dr. Rao", "note": "Add latest labs first"}
+        return {"decision": "approved", "reviewer": "Dr. Rao"}
+
+    responder = ReviewResponder(live_server.base_url, decide, interval=0.02)
+    with responder:
+        runner = AdtRunner(
+            page,
+            live_server.base_url,
+            offline_client,
+            timeout_ms=6000,
+            hitl=True,
+            review_timeout_s=15,
+            review_poll_ms=25,
+        )
+        with pytest.raises(RunnerError) as excinfo:
+            runner.run_scenario(scenarios["john-doe"])
+
+    assert str(excinfo.value) == (
+        "Human review rejected at Review drafted handoff note (transfer) (REV-0004): "
+        "Add latest labs first"
+    )
+    assert [error for error in responder.errors if not error.startswith("poll:")] == []
+
+    store = live_server.store
+    assert [review["id"] for review in store.list_reviews()] == [
+        "REV-0001", "REV-0002", "REV-0003", "REV-0004"
+    ]
+    assert store.pending_reviews() == []
+    patient = next(iter(store.patients.values())).to_dict()
+    reg = patient["registration_number"]
+    assert patient["status"] == "in_care" and patient["bed"] == "GW-2"
+    assert patient["department"] == "General Ward"
+    assert patient["transfers"] == [] and patient["discharge"] is None
+    assert len(patient["care_rounds"]) == 1
+    assert audit_actions(patient) == ["admitted", "assessment_recorded", "care_round_recorded"]
+    beds = {bed["id"]: bed for bed in store.list_beds()}
+    assert beds["GW-2"]["status"] == "occupied" and beds["GW-2"]["patient_reg"] == reg
+    assert beds["ICU-1"]["status"] == "available"
+    assert store.stats()["occupied"] == 1 and store.stats()["inpatients"] == 1
+
+    rejected = store.get_review("REV-0004")
+    assert rejected["status"] == "rejected" and rejected["reviewer"] == "Dr. Rao"
+    assert rejected["note"] == "Add latest labs first"
+    assert rejected["draft_name"] == "handoff_note" and rejected["edited"] is False
+    assert rejected["final_text"] == ""
+    assert rejected["draft_text"].startswith("SITUATION: John Doe")
+
+    assert [review["decision"] for review in runner.reviews] == [
+        "approved", "approved", "approved", "rejected"
+    ]
+    assert runner.reviews[-1]["id"] == "REV-0004"
+    assert runner.reviews[-1]["kind"] == "draft"
+    assert runner.reviews[-1]["stage"] == "transfer"
+    assert runner.reviews[-1]["target"] == "handoff_note"
+
+    # The transfer form was never opened or submitted; the chart shows the care round.
+    assert page.url.split("?")[0] == f"{live_server.base_url}/patients/{reg}"
+    assert "notice=Inpatient+care+round+recorded." in page.url
+    assert page.locator(sel.field("handoff_note").selector).count() == 0
+    assert runner.driver.text_if_visible(sel.ERROR_BANNER) == ""
+    assert page.locator(sel.ACTION_TRANSFER.selector).count() == 1
+
+
+def test_hitl_review_timeout_stops_without_submitting(live_server, scenarios, page, offline_client):
+    runner = AdtRunner(
+        page,
+        live_server.base_url,
+        offline_client,
+        timeout_ms=6000,
+        hitl=True,
+        review_timeout_s=0.35,
+        review_poll_ms=20,
+    )
+    started = time.monotonic()
+    with pytest.raises(RunnerError) as excinfo:
+        runner.run_scenario(scenarios["john-doe"], through="admit")
+    elapsed = time.monotonic() - started
+
+    assert str(excinfo.value) == (
+        "Human review REV-0001 (Approve admission) was not decided within 0.35s. "
+        f"Open {live_server.base_url}/review to approve or reject it, "
+        "or set the review timeout to 0 to wait indefinitely."
+    )
+    assert elapsed >= 0.3
+
+    store = live_server.store
+    assert store.patients == {}
+    stats = store.stats()
+    assert stats["occupied"] == 0 and stats["available"] == 12
+    pending = store.pending_reviews()
+    assert [review["id"] for review in pending] == ["REV-0001"]
+    stored = pending[0]
+    assert stored["status"] == "pending" and stored["decided_at"] is None
+    assert stored["reviewer"] == "" and stored["title"] == "Approve admission"
+    assert "Patient" in {field["label"] for field in stored["fields"]}
+    assert runner.reviews == []
+    assert runner.driver.text_if_visible(sel.ERROR_BANNER) == ""
+    assert page.url == f"{live_server.base_url}/patients/new"
+
+    # The timed-out request stays on the review queue for a human to decide later.
+    page.goto(f"{live_server.base_url}/review", wait_until="domcontentloaded")
+    card = page.locator('[data-testid="review-card-REV-0001"]')
+    assert card.count() == 1
+    assert "Approve admission" in card.inner_text()
+    assert page.locator('[data-testid="review-approve-REV-0001"]').count() == 1

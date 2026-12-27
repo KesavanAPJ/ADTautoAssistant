@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Sequence
+from urllib.parse import urlencode
 
 from adt.llm.gemini import GeminiClient, LlmConfig
 from adt.llm.planner import Plan, plan_command
@@ -30,6 +31,10 @@ DEFAULT_PORT = 4310
 DEFAULT_SCENARIO = "john-doe"
 # Pacing delay (seconds) between browser actions/stages for --headed runs.
 DEFAULT_SLOW_SECONDS = 0.25
+# Default seconds to wait for each human review decision (0 waits indefinitely).
+DEFAULT_HITL_TIMEOUT_S = 900.0
+HITL_TRUE_VALUES = ("1", "true", "t", "yes", "y", "on")
+HITL_FALSE_VALUES = ("", "0", "false", "f", "no", "n", "off")
 
 
 class CliError(RuntimeError):
@@ -269,6 +274,29 @@ def _print_result(result: Any, verbose: bool) -> None:
     if not result.drafts:
         print("  (none)")
 
+    reviews = getattr(result, "reviews", None) or []
+    if reviews:
+        print(f"Reviews ({len(reviews)})")
+        for index, review in enumerate(reviews, 1):
+            kind = str(review.get("kind") or "review")
+            target = str(
+                review.get("target")
+                or review.get("draft_name")
+                or review.get("stage")
+                or ""
+            )
+            status = str(review.get("decision") or review.get("status") or "")
+            if status == "approved":
+                detail = f"approved by {review.get('reviewer') or 'Reviewer'}"
+            else:
+                detail = status or "decided"
+            if review.get("edited"):
+                detail += " (edited)"
+            note = str(review.get("note") or "").strip()
+            if note:
+                detail += f" — {note}"
+            print(f"  {index}. [{review.get('id', '')}] {kind}:{target} — {detail}")
+
     if result.heals:
         print(f"Selector heals ({len(result.heals)})")
         for heal in result.heals:
@@ -353,12 +381,61 @@ def _delay_ms(args: argparse.Namespace) -> int:
     return int(round(raw * 1000))
 
 
+def _hitl_enabled(args: argparse.Namespace) -> bool:
+    """HITL on/off: --hitl/--no-hitl, then ADT_HITL, then off by default."""
+    flag = getattr(args, "hitl", None)
+    if flag is not None:
+        return bool(flag)
+    raw = (os.environ.get("ADT_HITL") or "").strip().lower()
+    if raw in HITL_TRUE_VALUES:
+        return True
+    if raw in HITL_FALSE_VALUES:
+        return False
+    raise CliError("ADT_HITL must be a boolean value (1/0, true/false, yes/no, on/off).")
+
+
+def _hitl_timeout_s(args: argparse.Namespace) -> float:
+    """Per-review timeout in seconds: --hitl-timeout, then ADT_HITL_TIMEOUT_S, then 900."""
+    raw = getattr(args, "hitl_timeout", None)
+    source = "--hitl-timeout"
+    if raw is None:
+        env_raw = (os.environ.get("ADT_HITL_TIMEOUT_S") or "").strip()
+        if env_raw:
+            source = "ADT_HITL_TIMEOUT_S"
+            try:
+                raw = float(env_raw)
+            except ValueError:
+                raise CliError(f"{source} must be a number of seconds, zero or greater.") from None
+        else:
+            raw = DEFAULT_HITL_TIMEOUT_S
+    if not math.isfinite(raw) or raw < 0:
+        raise CliError(f"{source} must be a number of seconds, zero or greater.")
+    return float(raw)
+
+
+def _reviewer_name() -> str:
+    reviewer = (os.environ.get("ADT_REVIEWER") or "").strip()
+    if len(reviewer) > 80:
+        raise CliError("ADT_REVIEWER is too long (max 80 characters).")
+    return reviewer
+
+
+def _review_url(base_url: str, reviewer: str = "") -> str:
+    url = f"{base_url.rstrip('/')}/review"
+    if reviewer:
+        url += "?" + urlencode({"reviewer": reviewer})
+    return url
+
+
 def _resolve_browser_args(args: argparse.Namespace) -> dict[str, Any]:
     """Load scenarios and (for ask) build the plan before any server/browser starts."""
     force_offline = bool(getattr(args, "offline", False))
     client, _config = _make_client(force_offline)
     scenarios = _load_scenarios()
     delay_ms = _delay_ms(args)
+    hitl = _hitl_enabled(args)
+    hitl_timeout_s = _hitl_timeout_s(args)
+    reviewer = _reviewer_name()
 
     if args.subcommand == "ask":
         text = " ".join(args.text).strip()
@@ -373,6 +450,9 @@ def _resolve_browser_args(args: argparse.Namespace) -> dict[str, Any]:
             "plan": plan,
             "scenario": None,
             "delay_ms": delay_ms,
+            "hitl": hitl,
+            "hitl_timeout_s": hitl_timeout_s,
+            "reviewer": reviewer,
         }
 
     key, scenario = _pick_scenario(scenarios, getattr(args, "scenario", None))
@@ -383,6 +463,9 @@ def _resolve_browser_args(args: argparse.Namespace) -> dict[str, Any]:
         "scenario": scenario,
         "scenario_key": key,
         "delay_ms": delay_ms,
+        "hitl": hitl,
+        "hitl_timeout_s": hitl_timeout_s,
+        "reviewer": reviewer,
     }
 
 
@@ -397,14 +480,30 @@ def _cmd_browser(args: argparse.Namespace) -> int:
     plan: Plan | None = prepared["plan"]
     scenario: Scenario | None = prepared["scenario"]
     delay_ms: int = prepared["delay_ms"]
+    hitl: bool = prepared["hitl"]
+    hitl_timeout_s: float = prepared["hitl_timeout_s"]
+    reviewer: str = prepared["reviewer"]
 
     running = resolve_server(args, verbose=bool(args.verbose))
+    review_url = _review_url(running.base_url, reviewer) if hitl else ""
     try:
         print(f"Demo app    : {running.base_url} ({'reused existing' if not running.owned else 'started in-process'})")
         print(f"AI          : {client.label}")
         print(f"Browser     : Chromium ({'headed' if args.headed else 'headless'})")
         if delay_ms > 0:
             print(f"Pace        : {delay_ms} ms per action")
+        if hitl:
+            print(f"Review URL  : {review_url}", flush=True)
+
+        def _on_review(review: dict[str, Any]) -> None:
+            kind = str(review.get("kind") or "review")
+            stage = str(review.get("stage") or "")
+            title = str(review.get("title") or "")
+            print(
+                f"Review needed: {review.get('id', '')} [{kind}: {stage}] {title} — open {review_url}",
+                flush=True,
+            )
+
         if scenario is not None:
             print(f"Scenario    : {prepared.get('scenario_key')} — {scenario.title or prepared.get('scenario_key')}")
         if plan is None:
@@ -419,7 +518,15 @@ def _cmd_browser(args: argparse.Namespace) -> int:
                 context = browser.new_context(viewport={"width": 1366, "height": 950})
                 page = context.new_page()
                 try:
-                    runner = AdtRunner(page, running.base_url, client, delay_ms=delay_ms)
+                    runner = AdtRunner(
+                        page,
+                        running.base_url,
+                        client,
+                        delay_ms=delay_ms,
+                        hitl=hitl,
+                        review_timeout_s=hitl_timeout_s,
+                        on_review=_on_review if hitl else None,
+                    )
                     if plan is not None:
                         result = runner.run_plan(plan, scenarios, through=args.through)
                     else:
@@ -490,6 +597,25 @@ def _add_browser_flags(parser: argparse.ArgumentParser) -> None:
         "--keep-open",
         action="store_true",
         help="Leave the browser window open and wait for Enter before closing it.",
+    )
+    parser.add_argument(
+        "--hitl",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Pause before every stage submission and generated draft until a human approves, "
+            "edits, or rejects it on the web review page (env: ADT_HITL; --no-hitl disables)."
+        ),
+    )
+    parser.add_argument(
+        "--hitl-timeout",
+        type=float,
+        default=None,
+        metavar="SECONDS",
+        help=(
+            "Seconds to wait for each human review decision, 0 to wait indefinitely "
+            f"(env: ADT_HITL_TIMEOUT_S; default {DEFAULT_HITL_TIMEOUT_S:g})."
+        ),
     )
     parser.add_argument(
         "--base-url",

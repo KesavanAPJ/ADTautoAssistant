@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{% block title %}WardFlow ADT{% endblock %}</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}">
+  {% block head %}{% endblock %}
 </head>
 <body>
   <header class="topbar">
@@ -15,6 +16,7 @@
       </a>
       <nav class="topnav" aria-label="Primary">
         <a class="nav-link" href="{{ url_for('dashboard') }}" data-testid="nav-dashboard">Bed board</a>
+        <a class="nav-link" href="{{ url_for('review_queue') }}" data-testid="nav-review">Review{% if pending_review_count %}<span class="nav-count" data-testid="nav-review-count">{{ pending_review_count }}</span>{% endif %}</a>
         <a class="btn btn-primary btn-sm" href="{{ url_for('new_patient') }}" data-testid="nav-new-admission">+ New admission</a>
       </nav>
     </div>
@@ -25,5 +27,6 @@
     {% block content %}{% endblock %}
   </main>
   <footer class="footer">WardFlow ADT demo &middot; synthetic data only &middot; not for clinical use</footer>
+  {% block scripts %}{% endblock %}
 </body>
 </html>

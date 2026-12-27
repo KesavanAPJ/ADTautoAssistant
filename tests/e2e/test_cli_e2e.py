@@ -7,6 +7,7 @@ failures exit before a browser is opened.
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import socket
@@ -19,6 +20,7 @@ from pathlib import Path
 import pytest
 
 from adt.llm.gemini import DEFAULT_MODEL, DEFAULT_TIMEOUT_MS, OFFLINE_LABEL
+from tests.support import ReviewResponder
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 SCREENSHOTS_DIR = PROJECT_ROOT / "screenshots"
@@ -31,6 +33,9 @@ ENV_VARS_TO_CLEAR = (
     "ADT_SCENARIOS_DIR",
     "ADT_DEMO_PORT",
     "ADT_SLOW_SECONDS",
+    "ADT_HITL",
+    "ADT_HITL_TIMEOUT_S",
+    "ADT_REVIEWER",
 )
 
 
@@ -68,8 +73,6 @@ def healthy(base_url: str) -> bool:
         with urllib.request.urlopen(base_url.rstrip("/") + "/health", timeout=1.0) as response:
             if response.status != 200:
                 return False
-            import json
-
             payload = json.loads(response.read().decode("utf-8"))
             return isinstance(payload, dict) and payload.get("status") == "ok"
     except Exception:
@@ -93,6 +96,49 @@ def stop_process(proc: subprocess.Popen[str]) -> None:
     except subprocess.TimeoutExpired:
         proc.kill()
         proc.wait(timeout=5)
+
+
+def run_cli_answering_reviews(
+    *args: str,
+    port: int,
+    decide=None,
+    timeout: int = 120,
+    **env_extra: str,
+) -> tuple[subprocess.CompletedProcess[str], ReviewResponder]:
+    """Run a browser CLI command that owns its server on ``port``.
+
+    Once the owned demo server is healthy, pending reviews are answered through
+    the live JSON API while the subprocess runs.
+    """
+    base_url = f"http://127.0.0.1:{port}"
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "adt", *args, "--port", str(port)],
+        cwd=str(PROJECT_ROOT),
+        env=clean_env(**env_extra),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    responder = ReviewResponder(base_url, decide, interval=0.02)
+    try:
+        assert wait_until(lambda: healthy(base_url) or proc.poll() is not None, timeout=20), (
+            "CLI did not start its demo server in time"
+        )
+        if proc.poll() is not None:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        else:
+            with responder:
+                stdout, stderr = proc.communicate(timeout=timeout)
+    except BaseException:
+        stop_process(proc)
+        raise
+    completed = subprocess.CompletedProcess(
+        proc.args, proc.returncode, stdout=stdout, stderr=stderr
+    )
+    return completed, responder
 
 
 # ================================================================ non-browser
@@ -282,6 +328,243 @@ def test_cli_rejected_discharge_exits_1_and_closes_owned_server():
     base_url = demo_match.group(1)
     assert wait_until(lambda: not healthy(base_url), timeout=5.0)
     assert "Screenshot" not in out
+
+
+# ==================================================================== HITL
+
+CLI_EDITED_HANDOFF_TEXT = (
+    "SITUATION: John Doe (GW-2) requires ICU transfer for rising oxygen needs. "
+    "ASSESSMENT: Pneumonia with right lower lobe consolidation. "
+    "RECOMMENDATION: Continue IV antibiotics and hourly SpO2 monitoring."
+)
+CLI_EDITED_SUMMARY_TEXT = (
+    "Discharge summary: John Doe was admitted with community-acquired pneumonia, "
+    "improved on intravenous antibiotics and ICU monitoring, and is discharged home "
+    "in stable condition with respiratory clinic follow-up in one week."
+)
+CLI_REVIEW_SEQUENCE = [
+    ("stage", "admit", "Approve admission"),
+    ("stage", "assess", "Approve assessment"),
+    ("stage", "care", "Approve care round 1"),
+    ("draft", "transfer", "Review drafted handoff note"),
+    ("stage", "transfer", "Approve transfer"),
+    ("draft", "discharge", "Review drafted discharge summary"),
+    ("draft", "discharge", "Review drafted patient education"),
+    ("stage", "discharge", "Approve discharge"),
+]
+
+
+def test_cli_hitl_reviews_all_stages_and_drafts_with_edits():
+    edits = {"handoff_note": CLI_EDITED_HANDOFF_TEXT, "summary": CLI_EDITED_SUMMARY_TEXT}
+
+    def decide(review):
+        if review["kind"] == "draft":
+            payload = {"decision": "approved", "reviewer": "Dr. Rao"}
+            name = review["draft_name"]
+            if name in edits:
+                payload["edited_text"] = edits[name]
+                payload["note"] = "Edited for clarity"
+            elif name == "education_note":
+                payload["note"] = "Readability checked"
+            return payload
+        return {"decision": "approved", "reviewer": "Dr. Rao", "note": "Chart checked"}
+
+    port = free_port()
+    result, responder = run_cli_answering_reviews(
+        "demo", "--scenario", "john-doe", "--offline", "--hitl", "--hitl-timeout", "30",
+        "--verbose",
+        port=port,
+        decide=decide,
+        ADT_REVIEWER="Dr. Rao",
+    )
+    base_url = f"http://127.0.0.1:{port}"
+    assert result.returncode == 0, result.stderr
+    assert "Traceback" not in result.stderr
+
+    all_ids = [f"REV-{index:04d}" for index in range(1, 9)]
+    assert [review["id"] for review in responder.seen] == all_ids
+    assert [review["status"] for review in responder.decisions] == ["approved"] * 8
+    assert [error for error in responder.errors if not error.startswith("poll:")] == []
+
+    out = result.stdout
+    review_url = f"{base_url}/review?reviewer=Dr.+Rao"
+    assert f"Demo app    : {base_url} (started in-process)" in out
+    assert f"AI          : {OFFLINE_LABEL}" in out
+    assert "Browser     : Chromium (headless)" in out
+    assert f"Review URL  : {review_url}" in out.splitlines()
+    assert "Run summary" in out
+    assert "Final status : Discharged (discharged)" in out
+
+    # One progress line per request, in order, all before the final summary.
+    needed_lines = [
+        f"Review needed: REV-{index:04d} [{kind}: {stage}] {title} — open {review_url}"
+        for index, (kind, stage, title) in enumerate(CLI_REVIEW_SEQUENCE, 1)
+    ]
+    positions = []
+    for line in needed_lines:
+        assert out.count(line) == 1, out
+        positions.append(out.index(line))
+    assert positions == sorted(positions)
+    assert out.index(f"Review URL  : {review_url}") < positions[0]
+    assert positions[-1] < out.index("Run summary")
+
+    # The run summary lists every approved review, including edits and notes.
+    assert "Drafts (3)" in out
+    assert "Reviews (8)" in out
+    assert f"  - handoff_note [template]: {CLI_EDITED_HANDOFF_TEXT}" in out
+    assert f"  - summary [template]: {CLI_EDITED_SUMMARY_TEXT}" in out
+    expected_review_lines = [
+        "  1. [REV-0001] stage:admit — approved by Dr. Rao — Chart checked",
+        "  2. [REV-0002] stage:assess — approved by Dr. Rao — Chart checked",
+        "  3. [REV-0003] stage:care — approved by Dr. Rao — Chart checked",
+        "  4. [REV-0004] draft:handoff_note — approved by Dr. Rao (edited) — Edited for clarity",
+        "  5. [REV-0005] stage:transfer — approved by Dr. Rao — Chart checked",
+        "  6. [REV-0006] draft:summary — approved by Dr. Rao (edited) — Edited for clarity",
+        "  7. [REV-0007] draft:education_note — approved by Dr. Rao — Readability checked",
+        "  8. [REV-0008] stage:discharge — approved by Dr. Rao — Chart checked",
+    ]
+    for line in expected_review_lines:
+        assert line in out, out
+    assert out.index("Drafts (3)") < out.index("Reviews (8)") < out.index("Selector heals: none")
+
+    # The final chart (printed by --verbose) contains the approved edits.
+    marker = "Final patient record:\n"
+    assert marker in out
+    record, _end = json.JSONDecoder().raw_decode(out[out.index(marker) + len(marker):])
+    assert record["status"] == "discharged" and record["bed"] == "ICU-1"
+    assert record["transfers"][0]["handoff_note"] == CLI_EDITED_HANDOFF_TEXT
+    assert record["discharge"]["summary"] == CLI_EDITED_SUMMARY_TEXT
+    education_text = record["discharge"]["education_note"]
+    assert education_text.startswith("Going home: instructions for John Doe.")
+    assert f"  - education_note [template]: {education_text}" in out
+    assert record["discharge"]["documentation_source"] == "manual"
+
+    # The CLI-owned server is gone once the subprocess exits.
+    assert wait_until(lambda: not healthy(base_url), timeout=5.0)
+
+
+def test_cli_hitl_env_enables_reviews_and_rejection_exits_1():
+    port = free_port()
+    result, responder = run_cli_answering_reviews(
+        "demo", "--scenario", "john-doe", "--offline",
+        port=port,
+        decide=lambda review: {
+            "decision": "rejected",
+            "reviewer": "Dr. Rao",
+            "note": "Consent form missing",
+        },
+        ADT_HITL="1",
+        ADT_HITL_TIMEOUT_S="30",
+    )
+    base_url = f"http://127.0.0.1:{port}"
+    assert result.returncode == 1
+    assert (
+        "Error: Human review rejected at Approve admission (admit) (REV-0001): "
+        "Consent form missing" in result.stderr
+    )
+    assert "Traceback" not in result.stderr
+
+    out = result.stdout
+    assert f"Demo app    : {base_url} (started in-process)" in out
+    assert "Review URL  :" in out
+    review_url_lines = [line for line in out.splitlines() if line.startswith("Review URL  :")]
+    # ADT_REVIEWER is unset in this run, so the link has no reviewer query.
+    assert review_url_lines == [f"Review URL  : {base_url}/review"]
+    assert out.count("Review needed:") == 1
+    assert (
+        f"Review needed: REV-0001 [stage: admit] Approve admission — open {base_url}/review"
+        in out
+    )
+    assert "Run summary" not in out and "Done:" not in out and "Reviews (" not in out
+    assert [review["id"] for review in responder.seen] == ["REV-0001"]
+    assert [error for error in responder.errors if not error.startswith("poll:")] == []
+    assert wait_until(lambda: not healthy(base_url), timeout=5.0)
+
+
+def test_cli_hitl_timeout_exits_1_and_closes_owned_server():
+    result = run_cli(
+        "run", "--scenario", "john-doe", "--offline",
+        "--port", "0", "--hitl", "--hitl-timeout=0.5",
+        timeout=60,
+    )
+    assert result.returncode == 1
+    out = result.stdout
+    demo_match = re.search(
+        r"^Demo app    : (http://127\.0\.0\.1:\d+) \(started in-process\)$", out, flags=re.MULTILINE
+    )
+    assert demo_match, out
+    demo_url = demo_match.group(1)
+    review_url = f"{demo_url}/review"
+    assert f"Review URL  : {review_url}" in out.splitlines()
+    assert (
+        f"Review needed: REV-0001 [stage: admit] Approve admission — open {review_url}" in out
+    )
+    assert "Run summary" not in out and "Done:" not in out
+    assert (
+        "Error: Human review REV-0001 (Approve admission) was not decided within 0.5s. "
+        f"Open {review_url} to approve or reject it, or set the review timeout to 0 to wait indefinitely."
+        in result.stderr
+    )
+    assert "Traceback" not in result.stderr
+    assert wait_until(lambda: not healthy(demo_url), timeout=5.0)
+
+
+def test_cli_invalid_hitl_configuration_fails_early_before_server_or_browser():
+    env_cases = [
+        (
+            {"ADT_HITL": "maybe"},
+            "ADT_HITL must be a boolean value (1/0, true/false, yes/no, on/off).",
+        ),
+        (
+            {"ADT_HITL_TIMEOUT_S": "abc"},
+            "ADT_HITL_TIMEOUT_S must be a number of seconds, zero or greater.",
+        ),
+        (
+            {"ADT_HITL_TIMEOUT_S": "-2"},
+            "ADT_HITL_TIMEOUT_S must be a number of seconds, zero or greater.",
+        ),
+        (
+            {"ADT_REVIEWER": "x" * 81},
+            "ADT_REVIEWER is too long (max 80 characters).",
+        ),
+    ]
+    commands = [
+        ("demo", "--offline", "--port", "0"),
+        ("run", "--scenario", "john-doe", "--offline", "--port", "0"),
+        ("ask", "admit Priya Sharma", "--offline", "--port", "0"),
+    ]
+    for env, message in env_cases:
+        for args in commands:
+            result = run_cli(*args, **env)
+            assert result.returncode == 1, (args, env, result.stdout, result.stderr)
+            assert result.stdout == ""
+            assert message in result.stderr
+            assert "Error: " in result.stderr and "Traceback" not in result.stderr
+
+    for bad in ("-1", "nan", "inf"):
+        result = run_cli(
+            "demo", "--offline", "--port", "0", "--hitl", f"--hitl-timeout={bad}"
+        )
+        assert result.returncode == 1
+        assert result.stdout == ""
+        assert "--hitl-timeout must be a number of seconds, zero or greater." in result.stderr
+        assert "Traceback" not in result.stderr
+
+
+def test_cli_no_hitl_flag_overrides_invalid_adt_hitl_env():
+    result = run_cli(
+        "run", "--scenario", "priya-sharma", "--through", "admit",
+        "--offline", "--port", "0", "--no-hitl",
+        timeout=60,
+        ADT_HITL="maybe",
+    )
+    assert result.returncode == 0, result.stderr
+    out = result.stdout
+    assert "Review URL" not in out and "Review needed:" not in out
+    assert "Reviews (" not in out and "Drafts (0)" in out
+    assert "Run summary" in out
+    assert "Final status : Admitted (admitted)" in out
+    assert "Completed the admission form" in out
 
 
 # ===================================================== serve + cross-process flow

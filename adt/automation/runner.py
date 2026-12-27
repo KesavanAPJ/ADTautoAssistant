@@ -7,10 +7,12 @@ JSON API. It never decides clinical rules: the Flask store is the source of trut
 """
 from __future__ import annotations
 
+import json
+import math
 import re
 import time
 from dataclasses import asdict, dataclass, field
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import Page
@@ -66,6 +68,7 @@ class CycleResult:
     steps: list[dict[str, Any]] = field(default_factory=list)
     drafts: list[dict[str, str]] = field(default_factory=list)
     heals: list[dict[str, Any]] = field(default_factory=list)
+    reviews: list[dict[str, Any]] = field(default_factory=list)
     record: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -78,6 +81,17 @@ def _format_value(value: Any) -> str:
     if isinstance(value, float):
         return f"{value:g}"
     return str(value)
+
+
+def _preview(value: Any) -> Any:
+    """Readable review-preview value (booleans as Yes/No; None as blank)."""
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "Yes" if value else "No"
+    if isinstance(value, float):
+        return f"{value:g}"
+    return value
 
 
 def _same_value(actual: Any, expected: Any) -> bool:
@@ -104,21 +118,33 @@ class AdtRunner:
         *,
         timeout_ms: int = 8000,
         delay_ms: int = 0,
+        hitl: bool = False,
+        review_timeout_s: float = 900.0,
+        review_poll_ms: int = 250,
+        on_review: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.page = page
         self.base_url = base_url.rstrip("/")
         self.llm = llm
         self.delay_ms = max(0, int(delay_ms))
+        if not math.isfinite(review_timeout_s) or review_timeout_s < 0:
+            raise RunnerError("review_timeout_s must be zero or a positive number of seconds.")
+        self.hitl = bool(hitl)
+        self.review_timeout_s = float(review_timeout_s)
+        self.review_poll_ms = max(1, int(review_poll_ms))
+        self.on_review = on_review
         self.driver = ResilientDriver(page, llm=llm, timeout_ms=timeout_ms, delay_ms=self.delay_ms)
         self.timeout_ms = timeout_ms
         self.steps: list[dict[str, Any]] = []
         self.drafts: list[dict[str, str]] = []
+        self.reviews: list[dict[str, Any]] = []
 
     # ------------------------------------------------------------- bookkeeping
     def _begin(self, workflow: str) -> None:
         self.workflow = workflow
         self.steps = []
         self.drafts = []
+        self.reviews = []
         self.driver.reset_heals()
 
     def _add_step(self, stage: str, action: str, detail: str) -> None:
@@ -136,6 +162,7 @@ class AdtRunner:
             steps=[dict(step) for step in self.steps],
             drafts=[dict(draft) for draft in self.drafts],
             heals=[dict(heal) for heal in self.driver.heals],
+            reviews=[dict(review) for review in self.reviews],
             record=record,
         )
 
@@ -219,6 +246,133 @@ class AdtRunner:
             )
         return match.group(1)
 
+    # ------------------------------------------------------------ human review
+    def _post_json(self, path: str, payload: dict[str, Any]) -> tuple[int, Any]:
+        url = f"{self.base_url}{path}"
+        try:
+            response = self.page.context.request.post(
+                url,
+                data=json.dumps(payload),
+                headers={"Content-Type": "application/json"},
+                timeout=self.timeout_ms,
+            )
+        except PlaywrightError as exc:
+            raise RunnerError(f"Could not reach the demo app API at {url}: {exc}") from exc
+        try:
+            data = response.json()
+        except Exception:
+            data = None
+        return response.status, data
+
+    def _create_review(self, payload: dict[str, Any]) -> dict[str, Any]:
+        status, data = self._post_json("/api/reviews", payload)
+        if status not in (200, 201) or not isinstance(data, dict) or not data.get("id"):
+            message = data.get("error") if isinstance(data, dict) else f"HTTP {status}"
+            raise RunnerError(f"Could not create a human review request: {message}")
+        return data
+
+    def _fetch_review(self, review_id: str) -> dict[str, Any]:
+        status, data = self._api_get(f"/api/reviews/{review_id}")
+        if status != 200 or not isinstance(data, dict):
+            message = data.get("error") if isinstance(data, dict) else f"HTTP {status}"
+            raise RunnerError(f"Could not read human review {review_id}: {message}")
+        return data
+
+    def _record_review(self, review: Mapping[str, Any]) -> None:
+        self.reviews.append(
+            {
+                "id": str(review.get("id") or ""),
+                "kind": str(review.get("kind") or ""),
+                "stage": str(review.get("stage") or ""),
+                "target": str(review.get("draft_name") or review.get("stage") or ""),
+                "title": str(review.get("title") or ""),
+                "decision": str(review.get("status") or ""),
+                "reviewer": str(review.get("reviewer") or ""),
+                "note": str(review.get("note") or ""),
+                "edited": bool(review.get("edited")),
+                "decided_at": review.get("decided_at"),
+            }
+        )
+
+    def _await_review(self, review: dict[str, Any], label: str) -> dict[str, Any]:
+        """Poll the server until the reviewer approves or rejects; return the final review."""
+        review_id = str(review["id"])
+        title = str(review.get("title") or label)
+        deadline = (
+            time.monotonic() + self.review_timeout_s if self.review_timeout_s > 0 else None
+        )
+        while True:
+            current = self._fetch_review(review_id)
+            status = current.get("status")
+            if status == "approved":
+                self._record_review(current)
+                return current
+            if status == "rejected":
+                self._record_review(current)
+                note = str(current.get("note") or "").strip()
+                raise RunnerError(
+                    f"Human review rejected at {label} ({review_id})" + (f": {note}" if note else ".")
+                )
+            if deadline is not None and time.monotonic() >= deadline:
+                raise RunnerError(
+                    f"Human review {review_id} ({title}) was not decided within "
+                    f"{self.review_timeout_s:g}s. Open {self.base_url}/review to approve or "
+                    "reject it, or set the review timeout to 0 to wait indefinitely."
+                )
+            time.sleep(self.review_poll_ms / 1000.0)
+
+    def _gate_stage(
+        self,
+        stage: str,
+        title: str,
+        summary: str,
+        fields: dict[str, Any],
+    ) -> None:
+        """Pause before a submit and wait for a human decision on the web review page."""
+        if not self.hitl:
+            return
+        review = self._create_review(
+            {
+                "kind": "stage",
+                "stage": stage,
+                "title": title,
+                "summary": summary,
+                "fields": fields,
+            }
+        )
+        if self.on_review is not None:
+            self.on_review(review)
+        self._await_review(review, f"{title} ({stage})")
+
+    def _gate_draft(
+        self,
+        stage: str,
+        name: str,
+        title: str,
+        summary: str,
+        draft: Draft,
+    ) -> Draft:
+        """Pause before using a drafted document; approved edits replace the text."""
+        if not self.hitl:
+            return draft
+        review = self._create_review(
+            {
+                "kind": "draft",
+                "stage": stage,
+                "title": title,
+                "summary": summary,
+                "draft_name": name,
+                "draft_source": draft.source,
+                "draft_text": draft.text,
+                "editable": True,
+            }
+        )
+        if self.on_review is not None:
+            self.on_review(review)
+        decided = self._await_review(review, f"{title} ({stage})")
+        final_text = str(decided.get("final_text") or "").strip() or draft.text
+        return Draft(text=final_text, source=draft.source)
+
     # --------------------------------------------------------------------- stages
     def admit(self, scenario: Scenario) -> dict[str, Any]:
         """Fill and submit the admission form for a scenario's patient."""
@@ -231,8 +385,33 @@ class AdtRunner:
         sex = str(data.get("sex") or "").strip()
         if sex:
             self.driver.select(sel.field("sex"), sex)
-        self.driver.set_checked(sel.field("consent"), bool(data.get("consent")))
-        self.driver.select(sel.field("bed"), str(data.get("bed") or "").strip())
+        consent = bool(data.get("consent"))
+        self.driver.set_checked(sel.field("consent"), consent)
+        bed = str(data.get("bed") or "").strip()
+        self.driver.select(sel.field("bed"), bed)
+
+        expected_name = (
+            f"{str(data.get('first_name') or '').strip()} {str(data.get('last_name') or '').strip()}".strip()
+        )
+        self._gate_stage(
+            "admit",
+            "Approve admission",
+            f"Submit the admission form for {expected_name or 'this patient'} to bed {bed or '(none)'}.",
+            {
+                "Patient": expected_name,
+                "Date of birth": _preview(data.get("dob")),
+                "Sex": sex,
+                "MRN": _preview(data.get("mrn")),
+                "Phone": _preview(data.get("phone")),
+                "Address": _preview(data.get("address")),
+                "Insurance provider": _preview(data.get("insurance_provider")),
+                "Policy number": _preview(data.get("policy_number")),
+                "Assigned bed": bed,
+                "Consent obtained": "Yes" if consent else "No",
+                "Admitting physician": _preview(data.get("admitting_physician")),
+                "Reason for admission": _preview(data.get("admission_reason")),
+            },
+        )
 
         self.driver.click(sel.SUBMIT_ADMISSION)
         self._wait_after_submit()
@@ -241,8 +420,7 @@ class AdtRunner:
         reg = self._reg_from_url()
         record = self._get_patient(reg)
 
-        expected_name = f"{str(data.get('first_name') or '').strip()} {str(data.get('last_name') or '').strip()}".strip()
-        expected_bed = str(data.get("bed") or "").strip()
+        expected_bed = bed
         if record.get("status") != "admitted":
             raise RunnerError(f"Verification failed after admission: status is {record.get('status')!r}, expected 'admitted'.")
         if str(record.get("full_name") or "") != expected_name:
@@ -280,6 +458,24 @@ class AdtRunner:
             self.driver.fill(sel.field(name), _format_value(data.get(name)))
         for name in ASSESSMENT_TEXT_FIELDS:
             self.driver.fill(sel.field(name), _format_value(data.get(name)))
+
+        self._gate_stage(
+            "assess",
+            "Approve assessment",
+            f"Submit the clinical assessment form for {reg}.",
+            {
+                "Patient registration": reg,
+                "Temperature (C)": _preview(data.get("temperature_c")),
+                "Heart rate": _preview(data.get("heart_rate")),
+                "Respiratory rate": _preview(data.get("respiratory_rate")),
+                "Systolic blood pressure": _preview(data.get("bp_systolic")),
+                "Diastolic blood pressure": _preview(data.get("bp_diastolic")),
+                "SpO2 (%)": _preview(data.get("spo2")),
+                "Medical history": _preview(data.get("history")),
+                "Physical examination": _preview(data.get("exam")),
+                "Home medications": _preview(data.get("home_medications")),
+            },
+        )
 
         self.driver.click(sel.SUBMIT_ASSESSMENT)
         self._wait_after_submit()
@@ -322,6 +518,19 @@ class AdtRunner:
         self._goto(f"/patients/{reg}/care")
         for name in CARE_FIELDS:
             self.driver.fill(sel.field(name), _format_value(data.get(name)))
+
+        self._gate_stage(
+            "care",
+            f"Approve care round {count_before + 1}",
+            f"Submit care round {count_before + 1} for {reg}.",
+            {
+                "Patient registration": reg,
+                "Round note": _preview(data.get("note")),
+                "Treatment orders": _preview(data.get("orders")),
+                "Medications administered": _preview(data.get("medications_administered")),
+                "Diagnostics": _preview(data.get("diagnostics")),
+            },
+        )
 
         self.driver.click(sel.SUBMIT_CARE)
         self._wait_after_submit()
@@ -374,6 +583,13 @@ class AdtRunner:
             handoff_source = "provided"
         else:
             draft = draft_handoff_note(before, context, llm=self.llm)
+            draft = self._gate_draft(
+                "transfer",
+                "handoff_note",
+                "Review drafted handoff note",
+                "Draft of the transfer handoff note generated from the recorded chart facts.",
+                draft,
+            )
             handoff = draft.text
             handoff_source = draft.source
             self._add_draft("handoff_note", draft)
@@ -382,6 +598,23 @@ class AdtRunner:
         self.driver.select(sel.field("to_bed"), to_bed)
         self.driver.fill(sel.field("reason"), reason)
         self.driver.fill(sel.field("handoff_note"), handoff)
+
+        destination_dept = str(context.get("to_department") or "").strip()
+        destination_label = (
+            f"{destination_dept} bed {to_bed}" if destination_dept else f"bed {to_bed}"
+        )
+        self._gate_stage(
+            "transfer",
+            "Approve transfer",
+            f"Transfer {reg} from {old_department} bed {old_bed} to {destination_label}.",
+            {
+                "Patient registration": reg,
+                "From": f"{old_department} bed {old_bed}",
+                "To": destination_label,
+                "Transfer reason": reason,
+                "Handoff note": handoff,
+            },
+        )
 
         self.driver.click(sel.SUBMIT_TRANSFER)
         self._wait_after_submit()
@@ -437,6 +670,13 @@ class AdtRunner:
         summary_source: str | None = None
         if not summary:
             draft = draft_discharge_summary(before, context, llm=self.llm)
+            draft = self._gate_draft(
+                "discharge",
+                "summary",
+                "Review drafted discharge summary",
+                "Draft of the discharge summary generated from the recorded chart facts.",
+                draft,
+            )
             summary = draft.text
             summary_source = draft.source
             self._add_draft("summary", draft)
@@ -445,6 +685,13 @@ class AdtRunner:
         education_source: str | None = None
         if not education:
             draft = draft_patient_education(before, context, llm=self.llm)
+            draft = self._gate_draft(
+                "discharge",
+                "education_note",
+                "Review drafted patient education",
+                "Draft of the patient education note generated from the recorded chart facts.",
+                draft,
+            )
             education = draft.text
             education_source = draft.source
             self._add_draft("education_note", draft)
@@ -467,6 +714,22 @@ class AdtRunner:
         self.driver.fill(sel.field("follow_up"), follow_up)
         self.driver.fill(sel.field("education_note"), education)
         self.driver.select(sel.field("documentation_source"), documentation_source)
+
+        self._gate_stage(
+            "discharge",
+            "Approve discharge",
+            f"Discharge {reg} from {old_department} bed {old_bed} "
+            f"(documentation source: {documentation_source}).",
+            {
+                "Patient registration": reg,
+                "Discharge summary": summary,
+                "Follow-up plan": follow_up,
+                "Patient education note": education,
+                "Documentation source": documentation_source,
+                "Clinically ready": "Yes" if clinically_ready else "No",
+                "Billing cleared": "Yes" if billing_cleared else "No",
+            },
+        )
 
         self.driver.click(sel.SUBMIT_DISCHARGE)
         self._wait_after_submit()

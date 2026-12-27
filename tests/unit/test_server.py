@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import re
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
+from html import unescape
+from urllib.parse import parse_qs, urlparse
 
 import pytest
 
@@ -1190,3 +1193,897 @@ def test_every_status_has_a_display_label():
         "in_care": "In care",
         "discharged": "Discharged",
     }
+
+
+# ============================================================ human review: store
+
+
+def stage_review_payload(**overrides):
+    payload = {
+        "kind": "stage",
+        "stage": "admit",
+        "title": "Approve admission",
+        "summary": "Submit the admission form for John Doe to bed GW-2.",
+        "fields": {
+            "Patient": "John Doe",
+            "Assigned bed": "GW-2",
+            "Consent obtained": "Yes",
+        },
+    }
+    payload.update(overrides)
+    return payload
+
+
+def draft_review_payload(**overrides):
+    payload = {
+        "kind": "draft",
+        "stage": "discharge",
+        "title": "Review drafted discharge summary",
+        "summary": "Draft generated from the recorded chart facts.",
+        "draft_name": "summary",
+        "draft_source": "template",
+        "draft_text": "Original drafted document text for review.",
+        "editable": True,
+    }
+    payload.update(overrides)
+    return payload
+
+
+def create_stage_review(client, **overrides):
+    response = client.post("/api/reviews", json=stage_review_payload(**overrides))
+    assert response.status_code == 201, response.get_data(as_text=True)
+    return response.get_json()
+
+
+def create_draft_review(client, **overrides):
+    response = client.post("/api/reviews", json=draft_review_payload(**overrides))
+    assert response.status_code == 201, response.get_data(as_text=True)
+    return response.get_json()
+
+
+def test_new_store_review_queue_is_empty_and_snapshot_is_unchanged(store):
+    assert store.reviews == {}
+    assert store.pending_reviews() == []
+    assert store.list_reviews() == []
+    assert store.list_reviews("pending") == []
+    snapshot = store.snapshot()
+    assert set(snapshot) == {"beds", "patients"}
+    assert "reviews" not in snapshot
+
+
+def test_request_stage_review_normalises_fields_and_returns_copy(store):
+    created = store.request_review(**stage_review_payload())
+
+    assert created["id"] == "REV-0001"
+    assert created["kind"] == "stage"
+    assert created["stage"] == "admit"
+    assert created["title"] == "Approve admission"
+    assert created["summary"] == "Submit the admission form for John Doe to bed GW-2."
+    assert created["fields"] == [
+        {"label": "Patient", "value": "John Doe"},
+        {"label": "Assigned bed", "value": "GW-2"},
+        {"label": "Consent obtained", "value": "Yes"},
+    ]
+    assert created["draft_name"] == "" and created["draft_source"] == ""
+    assert created["draft_text"] == ""
+    assert created["editable"] is False
+    assert created["status"] == "pending"
+    assert created["reviewer"] == "" and created["note"] == ""
+    assert created["edited"] is False and created["final_text"] == ""
+    assert created["created_at"] and created["decided_at"] is None
+
+    # The queue owns its data: mutating a returned copy must not change the store.
+    created["fields"].append({"label": "Injected", "value": "x"})
+    created["status"] = "approved"
+    stored = store.get_review("rev-0001")
+    assert stored["status"] == "pending" and len(stored["fields"]) == 3
+
+    # Stage reviews never store editable draft text, even if supplied.
+    second = store.request_review(
+        kind="stage",
+        stage="assess",
+        title="Approve assessment",
+        draft_text="not a draft",
+        editable=True,
+    )
+    assert second["id"] == "REV-0002"
+    assert second["draft_text"] == "" and second["editable"] is False
+    assert [review["id"] for review in store.pending_reviews()] == ["REV-0001", "REV-0002"]
+
+
+def test_request_draft_review_keeps_text_source_and_editable_flag(store):
+    draft = store.request_review(**draft_review_payload())
+    assert draft["id"] == "REV-0001"
+    assert draft["kind"] == "draft"
+    assert draft["stage"] == "discharge"
+    assert draft["draft_name"] == "summary"
+    assert draft["draft_source"] == "template"
+    assert draft["draft_text"] == "Original drafted document text for review."
+    assert draft["editable"] is True
+    assert draft["fields"] == [] and draft["status"] == "pending"
+
+    locked = store.request_review(**draft_review_payload(editable=False, draft_source="gemini"))
+    assert locked["id"] == "REV-0002"
+    assert locked["editable"] is False and locked["draft_source"] == "gemini"
+
+    no_source = store.request_review(
+        kind="draft", stage="transfer", title="Handoff", draft_name="handoff_note", draft_text="Note"
+    )
+    assert no_source["id"] == "REV-0003"
+    assert no_source["draft_source"] == "" and no_source["editable"] is False
+
+
+def test_request_review_accepts_list_fields_and_trims_labels(store):
+    review = store.request_review(
+        kind="draft",
+        stage=" discharge ",
+        title="  Review summary  ",
+        summary="  Draft from chart facts  ",
+        draft_name=" summary ",
+        draft_source=" gemini ",
+        draft_text="Line 1\nLine 2 \n",
+        editable=True,
+        fields=[
+            {"label": " A ", "value": None},
+            {"label": "B", "value": True},
+            {"label": "C", "value": 3.5},
+        ],
+    )
+    assert review["stage"] == "discharge"
+    assert review["title"] == "Review summary"
+    assert review["summary"] == "Draft from chart facts"
+    assert review["draft_name"] == "summary" and review["draft_source"] == "gemini"
+    assert review["draft_text"] == "Line 1\nLine 2 \n"
+    assert review["fields"] == [
+        {"label": "A", "value": ""},
+        {"label": "B", "value": "True"},
+        {"label": "C", "value": "3.5"},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"kind": "review"}, "Review kind must be 'stage' or 'draft'."),
+        ({"kind": ""}, "Review kind must be 'stage' or 'draft'."),
+        ({"stage": ""}, "Review stage is required."),
+        ({"stage": "   "}, "Review stage is required."),
+        ({"stage": "x" * 41}, "Review stage is too long (max 40 characters)."),
+        ({"title": ""}, "Review title is required."),
+        ({"title": "x" * 201}, "Review title is too long (max 200 characters)."),
+        ({"summary": "x" * 501}, "Review summary is too long (max 500 characters)."),
+        ({"draft_name": "x" * 81}, "Review draft name is too long (max 80 characters)."),
+        ({"draft_source": "x" * 41}, "Review draft source is too long (max 40 characters)."),
+        ({"kind": "draft", "draft_text": ""}, "Review draft text is required for draft reviews."),
+        ({"kind": "draft", "draft_text": "   \n"}, "Review draft text is required for draft reviews."),
+        ({"kind": "draft", "draft_text": None}, "Review draft text is required for draft reviews."),
+        ({"kind": "draft", "draft_text": "x" * 12001}, "Review draft text is too long (max 12000 characters)."),
+        ({"fields": "not fields"}, "Review fields must be a mapping or a list of {label, value} objects."),
+        ({"fields": 123}, "Review fields must be a mapping or a list of {label, value} objects."),
+        ({"fields": ["not a mapping"]}, "Review fields must be a mapping or a list of {label, value} objects."),
+        ({"fields": [{"value": "missing label"}]}, "Review fields must be a mapping or a list of {label, value} objects."),
+        ({"fields": [{"label": "  ", "value": "x"}]}, "Review field labels cannot be blank."),
+        ({"fields": [{"label": "x" * 121, "value": "v"}]}, "Review field label is too long (max 120 characters)."),
+        ({"fields": [{"label": "Field", "value": "v" * 8001}]}, "Review field value is too long (max 8000 characters)."),
+    ],
+)
+def test_request_review_validation_errors_are_400_and_create_nothing(store, overrides, message):
+    payload = stage_review_payload()
+    payload.update(overrides)
+    with pytest.raises(AdtError) as excinfo:
+        store.request_review(**payload)
+    assert str(excinfo.value) == message
+    assert excinfo.value.status == 400
+    assert store.reviews == {}
+
+
+def test_list_and_get_reviews_filter_by_status_and_report_errors(store):
+    for title in ("First", "Second", "Third"):
+        store.request_review(kind="stage", stage="admit", title=title)
+    store.decide_review("REV-0001", decision="approved")
+    store.decide_review("REV-0002", decision="rejected")
+
+    assert store.get_review(" REV-0001 ")["status"] == "approved"
+    assert store.get_review("rev-0003")["title"] == "Third"
+    assert [review["id"] for review in store.list_reviews()] == ["REV-0001", "REV-0002", "REV-0003"]
+    assert [review["id"] for review in store.list_reviews("pending")] == ["REV-0003"]
+    assert [review["id"] for review in store.pending_reviews()] == ["REV-0003"]
+    assert [review["id"] for review in store.list_reviews(" Approved ")] == ["REV-0001"]
+    assert [review["id"] for review in store.list_reviews("rejected")] == ["REV-0002"]
+
+    # Returned lists/snapshots are copies too.
+    pending = store.pending_reviews()
+    pending[0]["status"] = "approved"
+    assert store.get_review("REV-0003")["status"] == "pending"
+
+    with pytest.raises(AdtError) as excinfo:
+        store.get_review("rev-9999")
+    assert str(excinfo.value) == "Review REV-9999 was not found."
+    assert excinfo.value.status == 404
+
+    for bad_status in ("done", "", "  "):
+        with pytest.raises(AdtError) as excinfo:
+            store.list_reviews(bad_status)
+        assert str(excinfo.value) == "Review status must be 'pending', 'approved', or 'rejected'."
+        assert excinfo.value.status == 400
+
+
+def test_decide_stage_review_records_reviewer_note_and_defaults(store):
+    first = store.request_review(**stage_review_payload())
+    approved = store.decide_review(
+        " rev-0001 ",
+        decision=" APPROVED ",
+        reviewer="  Dr. Rao  ",
+        note="  Looks good  ",
+    )
+    assert approved["id"] == first["id"]
+    assert approved["status"] == "approved"
+    assert approved["reviewer"] == "Dr. Rao"
+    assert approved["note"] == "Looks good"
+    assert approved["edited"] is False and approved["final_text"] == ""
+    assert approved["created_at"] == first["created_at"]
+    assert approved["decided_at"]
+    assert store.pending_reviews() == []
+    assert [review["id"] for review in store.list_reviews("approved")] == ["REV-0001"]
+
+    second = store.request_review(**stage_review_payload(stage="assess", title="Approve assessment"))
+    rejected = store.decide_review(second["id"], decision="rejected", reviewer="   ", note="")
+    assert rejected["status"] == "rejected"
+    assert rejected["reviewer"] == "Reviewer"
+    assert rejected["note"] == "" and rejected["final_text"] == ""
+    assert rejected["edited"] is False and rejected["decided_at"]
+    assert [review["id"] for review in store.list_reviews("rejected")] == ["REV-0002"]
+
+
+def test_decide_draft_review_supports_edit_unchanged_and_rejected(store):
+    original = "Original drafted document text."
+
+    unchanged = store.request_review(**draft_review_payload(draft_text=f"  {original}\n"))
+    decided = store.decide_review(unchanged["id"], decision="approved")
+    assert decided["status"] == "approved"
+    assert decided["reviewer"] == "Reviewer"
+    assert decided["final_text"] == original
+    assert decided["edited"] is False
+    assert decided["draft_text"] == f"  {original}\n"  # original draft is preserved
+
+    whitespace_only = store.request_review(**draft_review_payload(draft_text=f" {original} "))
+    decided = store.decide_review(
+        whitespace_only["id"], decision="approved", edited_text=f"\n {original}  "
+    )
+    assert decided["final_text"] == original
+    assert decided["edited"] is False
+
+    edited = store.request_review(**draft_review_payload(draft_text=original))
+    decided = store.decide_review(
+        edited["id"], decision="approved", reviewer="Dr. Rao", edited_text="  Edited final text.  "
+    )
+    assert decided["final_text"] == "Edited final text."
+    assert decided["edited"] is True
+    assert decided["draft_text"] == original
+    assert decided["reviewer"] == "Dr. Rao"
+
+    rejected = store.request_review(**draft_review_payload(draft_text=original))
+    decided = store.decide_review(
+        rejected["id"], decision="rejected", note="Unsafe", edited_text="Should be ignored"
+    )
+    assert decided["status"] == "rejected"
+    assert decided["final_text"] == "" and decided["edited"] is False
+    assert decided["note"] == "Unsafe"
+    assert decided["draft_text"] == original
+
+
+def test_decide_review_validates_inputs_and_keeps_pending_state(store):
+    draft = store.request_review(**draft_review_payload(draft_text="Original draft text."))
+
+    with pytest.raises(AdtError) as excinfo:
+        store.decide_review(draft["id"], decision="maybe")
+    assert str(excinfo.value) == "Decision must be 'approved' or 'rejected'."
+    assert excinfo.value.status == 400
+
+    with pytest.raises(AdtError) as excinfo:
+        store.decide_review(draft["id"], decision="approved", reviewer="x" * 81)
+    assert str(excinfo.value) == "Reviewer name is too long (max 80 characters)."
+    assert excinfo.value.status == 400
+
+    with pytest.raises(AdtError) as excinfo:
+        store.decide_review(draft["id"], decision="approved", note="x" * 501)
+    assert str(excinfo.value) == "Review note is too long (max 500 characters)."
+    assert excinfo.value.status == 400
+
+    for bad_edit in (123, ["text"], {"text": "x"}):
+        with pytest.raises(AdtError) as excinfo:
+            store.decide_review(draft["id"], decision="approved", edited_text=bad_edit)  # type: ignore[arg-type]
+        assert str(excinfo.value) == "edited_text must be a string."
+        assert excinfo.value.status == 400
+
+    for blank_edit in ("", "   \n\t"):
+        with pytest.raises(AdtError) as excinfo:
+            store.decide_review(draft["id"], decision="approved", edited_text=blank_edit)
+        assert str(excinfo.value) == "Approved draft text cannot be empty."
+        assert excinfo.value.status == 400
+
+    # None of the rejected calls changed the pending review.
+    still = store.get_review(draft["id"])
+    assert still["status"] == "pending" and still["decided_at"] is None
+    assert still["reviewer"] == "" and still["final_text"] == ""
+
+    # A rejected decision with blank edited_text is fine (the text is not used).
+    rejected = store.decide_review(draft["id"], decision="rejected", edited_text="  ")
+    assert rejected["status"] == "rejected" and rejected["final_text"] == ""
+
+    # A blank message edit is allowed when no edit is supplied, or when rejecting.
+    other = store.request_review(**draft_review_payload(draft_text="Another original draft."))
+    approved = store.decide_review(other["id"], decision="approved")
+    assert approved["status"] == "approved"
+
+
+def test_decide_review_unknown_and_already_decided_errors(store):
+    stage = store.request_review(**stage_review_payload())
+
+    with pytest.raises(AdtError) as excinfo:
+        store.decide_review("rev-9999", decision="approved")
+    assert str(excinfo.value) == "Review REV-9999 was not found."
+    assert excinfo.value.status == 404
+    assert stage["status"] == "pending"
+
+    first = store.decide_review(stage["id"], decision="approved", reviewer="Dr. Rao", note="ok")
+    for verdict in ("approved", "rejected"):
+        with pytest.raises(AdtError) as excinfo:
+            store.decide_review(
+                stage["id"], decision=verdict, reviewer="Someone Else", note="changed", edited_text="x"
+            )
+        assert str(excinfo.value) == "Review REV-0001 has already been decided."
+        assert excinfo.value.status == 409
+
+    unchanged = store.get_review(stage["id"])
+    assert unchanged["status"] == "approved"
+    assert unchanged["reviewer"] == "Dr. Rao" and unchanged["note"] == "ok"
+    assert unchanged["decided_at"] == first["decided_at"]
+
+    rejected = store.request_review(**stage_review_payload(title="Reject me"))
+    store.decide_review(rejected["id"], decision="rejected")
+    with pytest.raises(AdtError) as excinfo:
+        store.decide_review(rejected["id"], decision="approved")
+    assert str(excinfo.value) == "Review REV-0002 has already been decided."
+    assert excinfo.value.status == 409
+    assert store.get_review(rejected["id"])["status"] == "rejected"
+
+
+def test_review_queue_is_thread_safe_for_requests_and_decisions(store):
+    def create(index: int) -> str:
+        return store.request_review(
+            kind="stage", stage="care", title=f"Approve care round {index}"
+        )["id"]
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        ids = list(pool.map(create, range(40)))
+    assert sorted(ids) == [f"REV-{index:04d}" for index in range(1, 41)]
+    assert len(store.list_reviews()) == 40
+
+    def decide(index: int):
+        try:
+            return store.decide_review(
+                ids[0], decision="approved" if index % 2 else "rejected", reviewer=f"R{index}"
+            )["status"]
+        except AdtError as exc:
+            return exc.status
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        outcomes = list(pool.map(decide, range(8)))
+    assert outcomes.count(409) == 7
+    assert outcomes.count("approved") + outcomes.count("rejected") == 1
+    assert len(store.pending_reviews()) == 39
+
+
+# ======================================================= human review: pages/API
+
+
+def test_review_page_empty_state_and_nav_link(client):
+    dashboard = client.get("/dashboard").get_data(as_text=True)
+    assert 'data-testid="nav-review"' in dashboard
+    assert 'href="/review"' in dashboard
+    assert 'data-testid="nav-review-count"' not in dashboard
+
+    response = client.get("/review")
+    assert response.status_code == 200
+    html = response.get_data(as_text=True)
+    assert "Human review queue" in html
+    assert 'data-testid="review-empty"' in html
+    assert "No pending reviews" in html
+    assert 'data-testid="review-card-' not in html
+    assert 'data-testid="review-decided"' not in html
+    assert 'data-testid="review-refresh"' in html
+    assert 'href="/review"' in html
+    assert 'data-testid="nav-review"' in html
+    assert 'data-testid="nav-review-count"' not in html
+    # Idle queue polls for new requests so the page refreshes itself.
+    assert "fetch(apiUrl" in html and "/api/reviews?status=pending" in html
+    assert "window.location.replace(reviewUrl" in html
+
+
+def test_review_page_renders_pending_stage_card_and_fields(client, store):
+    created = create_stage_review(
+        client,
+        fields={"Patient": "John Doe", "Assigned bed": "GW-2", "Notes": ""},
+    )
+    html = client.get("/review?reviewer=Dr.%20Rao").get_data(as_text=True)
+
+    assert f'data-testid="review-card-{created["id"]}"' in html
+    assert 'data-kind="stage" data-stage="admit"' in html
+    assert "Approve admission" in html
+    assert created["summary"] in html
+    assert "review-kind-stage" in html and "Stage" in html
+    assert f'data-testid="review-fields-{created["id"]}"' in html
+    assert "Patient" in html and "John Doe" in html
+    assert "Assigned bed" in html and "GW-2" in html
+    assert ">—<" in html  # empty proposed value placeholder
+    assert f'action="/review/{created["id"]}/decision"' in html
+    assert f'data-testid="review-reviewer-{created["id"]}"' in html
+    assert 'value="Dr. Rao"' in html
+    assert f'data-testid="review-note-{created["id"]}"' in html
+    assert f'data-testid="review-approve-{created["id"]}"' in html
+    assert "Approve &amp; submit" in html
+    assert f'data-testid="review-reject-{created["id"]}"' in html
+    assert f'data-testid="review-text-{created["id"]}"' not in html  # stage has no textarea
+    assert 'data-testid="review-empty"' not in html
+    assert 'data-testid="nav-review-count">1<' in html
+    assert "fetch(apiUrl" not in html  # no auto-refresh while a card is pending
+    assert 'data-testid="review-decided"' not in html
+
+    dashboard = client.get("/dashboard").get_data(as_text=True)
+    assert 'data-testid="nav-review-count">1<' in dashboard
+
+
+def test_review_page_renders_draft_card_with_editable_text_and_escaping(client):
+    created = create_draft_review(
+        client,
+        title="Review <draft> & summary",
+        draft_source="gemini",
+        draft_text="Draft line one.\n<script>alert('draft')</script> & more",
+        editable=True,
+    )
+    escaped_reviewer = "<b>Dr</b>"
+    html = client.get("/review", query_string={"reviewer": escaped_reviewer}).get_data(as_text=True)
+
+    assert f'data-testid="review-card-{created["id"]}"' in html
+    assert 'data-kind="draft" data-stage="discharge"' in html
+    assert "review-kind-draft" in html and "Draft" in html
+    assert "Draft source: gemini" in html and "review-source-gemini" in html
+    assert "Edit the text below if needed" in html
+    assert f'data-testid="review-text-{created["id"]}"' in html
+    assert "Approve edits &amp; submit" in html
+    assert "Draft line one." in html
+    assert "&lt;script&gt;alert(&#39;draft&#39;)&lt;/script&gt; &amp; more" in html
+    assert "<script>alert('draft')</script>" not in html
+    assert "Review &lt;draft&gt; &amp; summary" in html
+    assert "Review <draft> & summary" not in html
+    assert 'value="&lt;b&gt;Dr&lt;/b&gt;"' in html
+    assert "<b>Dr</b>" not in html
+
+    textarea = re.search(rf'<textarea[^>]*data-testid="review-text-{created["id"]}"[^>]*>', html)
+    assert textarea is not None and "readonly" not in textarea.group(0)
+
+    locked = create_draft_review(client, editable=False, draft_text="Locked draft text.")
+    html = client.get("/review").get_data(as_text=True)
+    locked_tag = re.search(rf'<textarea[^>]*data-testid="review-text-{locked["id"]}"[^>]*>', html)
+    assert locked_tag is not None and " readonly" in locked_tag.group(0)
+    assert "Locked draft text." in html
+    assert html.count("Edit the text below if needed") == 1  # only the editable card
+
+
+def test_review_page_recent_decisions_are_newest_first_and_limited(client):
+    ids = [
+        create_stage_review(client, title=f"Review {index}", stage="care")["id"]
+        for index in range(1, 15)
+    ]
+    for index, review_id in enumerate(ids, 1):
+        decision = "approved" if index % 2 == 0 else "rejected"
+        response = client.post(
+            f"/api/reviews/{review_id}/decision",
+            json={"decision": decision, "reviewer": f"Reviewer {index}", "note": f"note {index}"},
+        )
+        assert response.status_code == 200
+
+    html = client.get("/review").get_data(as_text=True)
+    assert "Recent decisions" in html and "12 shown" in html
+    shown = re.findall(r'data-testid="review-decided-(REV-\d+)"', html)
+    assert shown == [f"REV-{index:04d}" for index in range(14, 2, -1)]
+    assert 'data-testid="review-decided-REV-0002"' not in html
+    assert 'data-testid="review-decided-REV-0001"' not in html
+    assert "Reviewer 14" in html and "note 14" in html
+    assert "Approved" in html and "Rejected" in html
+    assert 'data-testid="review-empty"' in html
+    assert "fetch(apiUrl" in html  # idle again after all decisions
+    assert 'data-testid="nav-review-count"' not in html
+
+
+def test_review_form_stage_approve_redirects_with_notice_and_prefill(client, store):
+    first = create_stage_review(client)
+    second = create_stage_review(client, stage="assess", title="Approve assessment")
+
+    response = client.post(
+        f"/review/{first['id']}/decision",
+        data={"decision": "approved", "reviewer": "Dr. Rao", "note": "Looks good"},
+    )
+    assert response.status_code == 302
+    location = response.headers["Location"]
+    parsed = urlparse(location)
+    assert parsed.path == "/review"
+    query = parse_qs(parsed.query)
+    assert query["reviewer"] == ["Dr. Rao"]
+    assert query["notice"] == [
+        "Review REV-0001 approved. The automation will continue."
+    ]
+
+    stored = store.get_review(first["id"])
+    assert stored["status"] == "approved"
+    assert stored["reviewer"] == "Dr. Rao" and stored["note"] == "Looks good"
+    assert stored["edited"] is False and stored["final_text"] == ""
+
+    followed = client.get(location)
+    assert followed.status_code == 200
+    html = followed.get_data(as_text=True)
+    assert banner_text(html, "notice-banner") == (
+        "Review REV-0001 approved. The automation will continue."
+    )
+    assert 'data-testid="nav-review-count">1<' in html
+    assert f'data-testid="review-card-{first["id"]}"' not in html
+    assert f'data-testid="review-card-{second["id"]}"' in html
+    assert 'value="Dr. Rao"' in html
+    assert 'data-testid="review-decided-REV-0001"' in html
+    assert "Approved" in html and "Looks good" in html and "Dr. Rao" in html
+
+
+def test_review_form_draft_approve_with_edits_and_reject_flow(client, store):
+    edited_draft = create_draft_review(client, draft_text="Original draft one.")
+    response = client.post(
+        f"/review/{edited_draft['id']}/decision",
+        data={
+            "decision": "approved",
+            "reviewer": "Dr. Rao",
+            "note": "Tightened",
+            "edited_text": "  Final drafted text with changes.  ",
+        },
+    )
+    assert response.status_code == 302
+    query = parse_qs(urlparse(response.headers["Location"]).query)
+    assert query["notice"] == [
+        "Review REV-0001 approved with your edits. The automation will continue."
+    ]
+    assert query["reviewer"] == ["Dr. Rao"]
+    stored = store.get_review(edited_draft["id"])
+    assert stored["status"] == "approved"
+    assert stored["edited"] is True
+    assert stored["final_text"] == "Final drafted text with changes."
+    assert stored["draft_text"] == "Original draft one."
+    assert stored["reviewer"] == "Dr. Rao" and stored["note"] == "Tightened"
+
+    followed = client.get(response.headers["Location"])
+    html = followed.get_data(as_text=True)
+    assert banner_text(html, "notice-banner") == (
+        "Review REV-0001 approved with your edits. The automation will continue."
+    )
+    assert "Approved (edited)" in html and "Tightened" in html
+
+    unchanged_draft = create_draft_review(client, draft_text="Original draft two.")
+    response = client.post(
+        f"/review/{unchanged_draft['id']}/decision",
+        data={
+            "decision": "approved",
+            "reviewer": "Dr. Rao",
+            "edited_text": "  Original draft two. \n",
+        },
+    )
+    assert response.status_code == 302
+    query = parse_qs(urlparse(response.headers["Location"]).query)
+    assert query["notice"] == [
+        "Review REV-0002 approved. The automation will continue."
+    ]
+    stored = store.get_review(unchanged_draft["id"])
+    assert stored["edited"] is False
+    assert stored["final_text"] == "Original draft two."
+
+    rejected_draft = create_draft_review(client, draft_text="Original draft three.")
+    response = client.post(
+        f"/review/{rejected_draft['id']}/decision",
+        data={
+            "decision": "rejected",
+            "reviewer": "Dr. Rao",
+            "note": "Unsafe advice",
+            "edited_text": "Ignored on rejection",
+        },
+    )
+    assert response.status_code == 302
+    query = parse_qs(urlparse(response.headers["Location"]).query)
+    assert query["notice"] == [
+        "Review REV-0003 rejected. The automation will stop before this step is submitted."
+    ]
+    stored = store.get_review(rejected_draft["id"])
+    assert stored["status"] == "rejected"
+    assert stored["final_text"] == "" and stored["edited"] is False
+    assert stored["note"] == "Unsafe advice"
+    assert stored["draft_text"] == "Original draft three."
+    followed = client.get(response.headers["Location"])
+    html = followed.get_data(as_text=True)
+    assert banner_text(html, "notice-banner") == (
+        "Review REV-0003 rejected. The automation will stop before this step is submitted."
+    )
+    assert 'data-testid="review-decided-REV-0003"' in html
+    assert "Rejected" in html and "Unsafe advice" in html
+
+
+def test_review_form_errors_render_error_banner_with_status_and_keep_state(client, store):
+    response = client.post(
+        "/review/REV-9999/decision", data={"decision": "approved", "reviewer": "Dr. Rao"}
+    )
+    assert response.status_code == 404
+    html = response.get_data(as_text=True)
+    assert banner_text(html, "error-banner") == "Review REV-9999 was not found."
+    assert "Human review queue" in html
+
+    stage = create_stage_review(client)
+    cases = [
+        ({"decision": "maybe"}, 400, "Decision must be 'approved' or 'rejected'."),
+        ({"decision": "approved", "reviewer": "x" * 81}, 400, "Reviewer name is too long (max 80 characters)."),
+        ({"decision": "approved", "note": "x" * 501}, 400, "Review note is too long (max 500 characters)."),
+    ]
+    for form, expected_status, message in cases:
+        response = client.post(f"/review/{stage['id']}/decision", data=form)
+        assert response.status_code == expected_status
+        html = response.get_data(as_text=True)
+        assert unescape(banner_text(html, "error-banner")) == message
+        assert f'data-testid="review-card-{stage["id"]}"' in html
+        assert store.get_review(stage["id"])["status"] == "pending"
+
+    # A draft cannot be approved with blank edited text (store returns 400).
+    draft = create_draft_review(client, draft_text="Original draft text.")
+    response = client.post(
+        f"/review/{draft['id']}/decision",
+        data={"decision": "approved", "reviewer": "Dr. Rao", "edited_text": "   \n"},
+    )
+    assert response.status_code == 400
+    html = response.get_data(as_text=True)
+    assert banner_text(html, "error-banner") == "Approved draft text cannot be empty."
+    assert f'data-testid="review-text-{draft["id"]}"' in html
+    stored_draft = store.get_review(draft["id"])
+    assert stored_draft["status"] == "pending" and stored_draft["final_text"] == ""
+
+    # Default reviewer name when the form leaves it blank.
+    response = client.post(
+        f"/review/{stage['id']}/decision", data={"decision": "approved", "reviewer": "  "}
+    )
+    assert response.status_code == 302
+    stored = store.get_review(stage["id"])
+    assert stored["status"] == "approved" and stored["reviewer"] == "Reviewer"
+
+    # Deciding again through the form is a conflict (409) and changes nothing.
+    response = client.post(
+        f"/review/{stage['id']}/decision",
+        data={"decision": "rejected", "reviewer": "Someone Else"},
+    )
+    assert response.status_code == 409
+    html = response.get_data(as_text=True)
+    assert banner_text(html, "error-banner") == "Review REV-0001 has already been decided."
+    assert store.get_review(stage["id"])["status"] == "approved"
+    assert store.get_review(stage["id"])["reviewer"] == "Reviewer"
+
+
+def test_review_api_create_list_get_filter_and_unchanged_state(client, store):
+    empty = client.get("/api/reviews")
+    assert empty.status_code == 200 and empty.get_json() == {"reviews": []}
+    assert client.get("/api/reviews?status=pending").get_json() == {"reviews": []}
+    assert client.get("/api/reviews").is_json
+
+    bad_status = client.get("/api/reviews?status=done")
+    assert bad_status.status_code == 400
+    assert bad_status.get_json() == {
+        "error": "Review status must be 'pending', 'approved', or 'rejected'."
+    }
+    unknown = client.get("/api/reviews/rev-9999")
+    assert unknown.status_code == 404
+    assert unknown.get_json() == {"error": "Review REV-9999 was not found."}
+
+    stage = create_stage_review(client)
+    draft = create_draft_review(client)
+    assert stage["id"] == "REV-0001" and draft["id"] == "REV-0002"
+
+    listed = client.get("/api/reviews").get_json()
+    assert listed == {"reviews": [stage, draft]}
+    assert client.get("/api/reviews?status=pending").get_json() == {"reviews": [stage, draft]}
+    assert client.get("/api/reviews?status=approved").get_json() == {"reviews": []}
+    assert client.get("/api/reviews/REV-0001").get_json() == stage
+    assert client.get("/api/reviews/rev-0001").get_json() == stage
+    assert client.get("/api/reviews/REV-0002").get_json() == draft
+
+    response = client.post(
+        "/api/reviews/REV-0001/decision",
+        json={"decision": "approved", "reviewer": "Dr. Rao", "note": "ok"},
+    )
+    assert response.status_code == 200
+    decided = response.get_json()
+    assert decided["status"] == "approved" and decided["reviewer"] == "Dr. Rao"
+    assert client.get("/api/reviews?status=pending").get_json() == {"reviews": [draft]}
+    assert [review["id"] for review in client.get("/api/reviews?status=approved").get_json()["reviews"]] == [
+        "REV-0001"
+    ]
+
+    # The existing state API keeps its shape; reviews have their own endpoints.
+    state = client.get("/api/state").get_json()
+    assert set(state) == {"beds", "patients"}
+    assert store.get_review("REV-0001")["status"] == "approved"
+
+
+def test_review_api_create_rejects_bad_json_unknown_and_typed_fields(client, store):
+    for response in (
+        client.post("/api/reviews", data="not json", content_type="application/json"),
+        client.post("/api/reviews", json=[]),
+        client.post("/api/reviews", json="text"),
+        client.post("/api/reviews"),
+    ):
+        assert response.status_code == 400
+        assert response.get_json() == {"error": "Request body must be a JSON object."}
+
+    unknown = client.post(
+        "/api/reviews",
+        json={"kind": "stage", "stage": "admit", "title": "Approve", "zeta": 1, "alpha": 2},
+    )
+    assert unknown.status_code == 400
+    assert unknown.get_json() == {"error": "Unknown review field(s): alpha, zeta."}
+
+    non_bool_editable = client.post(
+        "/api/reviews",
+        json={"kind": "draft", "stage": "admit", "title": "T", "draft_text": "Text", "editable": "yes"},
+    )
+    assert non_bool_editable.status_code == 400
+    assert non_bool_editable.get_json() == {"error": "editable must be a boolean."}
+    for not_bool in (1, 0, None, ["yes"]):
+        response = client.post(
+            "/api/reviews",
+            json={"kind": "draft", "stage": "admit", "title": "T", "draft_text": "Text", "editable": not_bool},
+        )
+        assert response.status_code == 400
+        assert response.get_json() == {"error": "editable must be a boolean."}
+    assert store.reviews == {}
+
+
+@pytest.mark.parametrize(
+    ("payload", "message"),
+    [
+        ({"stage": "admit", "title": "T"}, "Review kind must be 'stage' or 'draft'."),
+        ({"kind": "stage", "title": "T"}, "Review stage is required."),
+        ({"kind": "stage", "stage": "admit"}, "Review title is required."),
+        (
+            {"kind": "draft", "stage": "discharge", "title": "Summary"},
+            "Review draft text is required for draft reviews.",
+        ),
+        (
+            {"kind": "stage", "stage": "admit", "title": "T", "fields": "nope"},
+            "Review fields must be a mapping or a list of {label, value} objects.",
+        ),
+        (
+            {"kind": "stage", "stage": "admit", "title": "T", "summary": "x" * 501},
+            "Review summary is too long (max 500 characters).",
+        ),
+    ],
+)
+def test_review_api_create_delegates_validation_to_store(client, store, payload, message):
+    response = client.post("/api/reviews", json=payload)
+    assert response.status_code == 400
+    assert response.get_json() == {"error": message}
+    assert store.reviews == {}
+
+
+def test_review_api_decision_makes_edits_and_rejects(client, store):
+    draft = create_draft_review(client, draft_text="Original drafted text.")
+    response = client.post(
+        f"/api/reviews/{draft['id']}/decision",
+        json={
+            "decision": "approved",
+            "reviewer": "Dr. Rao",
+            "note": "Tightened",
+            "edited_text": "  Edited final text.  ",
+        },
+    )
+    assert response.status_code == 200
+    decided = response.get_json()
+    assert decided["status"] == "approved"
+    assert decided["reviewer"] == "Dr. Rao" and decided["note"] == "Tightened"
+    assert decided["edited"] is True and decided["final_text"] == "Edited final text."
+    assert decided["draft_text"] == "Original drafted text."
+    assert decided["decided_at"]
+
+    conflict = client.post(
+        f"/api/reviews/{draft['id']}/decision", json={"decision": "rejected"}
+    )
+    assert conflict.status_code == 409
+    assert conflict.get_json() == {"error": "Review REV-0001 has already been decided."}
+    assert store.get_review(draft["id"])["status"] == "approved"
+
+    stage = create_stage_review(client, stage="assess", title="Approve assessment")
+    response = client.post(
+        f"/api/reviews/{stage['id']}/decision",
+        json={"decision": "rejected", "note": "Needs vitals"},
+    )
+    assert response.status_code == 200
+    rejected = response.get_json()
+    assert rejected["status"] == "rejected"
+    assert rejected["reviewer"] == "Reviewer" and rejected["note"] == "Needs vitals"
+    assert rejected["final_text"] == "" and rejected["edited"] is False
+    assert rejected["decided_at"]
+
+    other = create_draft_review(client, draft_text="Another original draft.")
+    response = client.post(
+        f"/api/reviews/{other['id']}/decision", json={"decision": "approved"}
+    )
+    assert response.status_code == 200
+    approved = response.get_json()
+    assert approved["status"] == "approved"
+    assert approved["edited"] is False and approved["final_text"] == "Another original draft."
+    assert approved["reviewer"] == "Reviewer"
+
+
+def test_review_api_decision_validates_body_fields_and_state(client, store):
+    draft = create_draft_review(client, draft_text="Original drafted text.")
+
+    for response in (
+        client.post(f"/api/reviews/{draft['id']}/decision", data="nope", content_type="application/json"),
+        client.post(f"/api/reviews/{draft['id']}/decision", json=[]),
+        client.post(f"/api/reviews/{draft['id']}/decision"),
+    ):
+        assert response.status_code == 400
+        assert response.get_json() == {"error": "Request body must be a JSON object."}
+
+    unknown = client.post(
+        f"/api/reviews/{draft['id']}/decision",
+        json={"decision": "approved", "zeta": 1, "alpha": 2},
+    )
+    assert unknown.status_code == 400
+    assert unknown.get_json() == {"error": "Unknown decision field(s): alpha, zeta."}
+
+    cases = [
+        ({"decision": 1}, 400, "decision must be a string."),
+        ({"decision": "approved", "reviewer": 7}, 400, "reviewer must be a string."),
+        ({"decision": "approved", "note": ["x"]}, 400, "note must be a string."),
+        ({"decision": "maybe"}, 400, "Decision must be 'approved' or 'rejected'."),
+        ({"decision": "approved", "reviewer": "x" * 81}, 400, "Reviewer name is too long (max 80 characters)."),
+        ({"decision": "approved", "note": "x" * 501}, 400, "Review note is too long (max 500 characters)."),
+        ({"decision": "approved", "edited_text": 123}, 400, "edited_text must be a string."),
+        ({"decision": "approved", "edited_text": "   "}, 400, "Approved draft text cannot be empty."),
+    ]
+    for payload, expected_status, message in cases:
+        response = client.post(f"/api/reviews/{draft['id']}/decision", json=payload)
+        assert response.status_code == expected_status, (payload, response.get_data(as_text=True))
+        assert response.get_json() == {"error": message}
+        assert store.get_review(draft["id"])["status"] == "pending"
+
+    missing = client.post(
+        "/api/reviews/REV-9999/decision", json={"decision": "approved"}
+    )
+    assert missing.status_code == 404
+    assert missing.get_json() == {"error": "Review REV-9999 was not found."}
+
+    # The pending draft is still usable once a valid decision arrives.
+    response = client.post(
+        f"/api/reviews/{draft['id']}/decision",
+        json={"decision": "approved", "reviewer": "Dr. Rao"},
+    )
+    assert response.status_code == 200
+    assert response.get_json()["final_text"] == "Original drafted text."
+
+
+def test_pending_review_count_badge_appears_on_pages_and_clears(client, store):
+    first = create_stage_review(client)
+    second = create_draft_review(client)
+
+    for path in ("/dashboard", "/patients/new", "/review"):
+        html = client.get(path).get_data(as_text=True)
+        assert 'data-testid="nav-review-count">2<' in html
+
+    client.post(f"/api/reviews/{first['id']}/decision", json={"decision": "approved"})
+    html = client.get("/dashboard").get_data(as_text=True)
+    assert 'data-testid="nav-review-count">1<' in html
+
+    client.post(f"/api/reviews/{second['id']}/decision", json={"decision": "rejected"})
+    html = client.get("/dashboard").get_data(as_text=True)
+    assert 'data-testid="nav-review-count"' not in html
+    assert store.pending_reviews() == []

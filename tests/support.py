@@ -1,8 +1,11 @@
 """Shared helpers for the test suite: fake LLM, live server, form builders."""
 from __future__ import annotations
 
+import json
 import logging
 import threading
+import urllib.error
+import urllib.request
 from typing import Any, Callable
 
 from werkzeug.serving import make_server
@@ -71,6 +74,146 @@ class LiveServer:
         except Exception:
             pass
         self._thread.join(timeout=3)
+
+
+def api_json(
+    base_url: str,
+    method: str,
+    path: str,
+    payload: dict[str, Any] | None = None,
+    *,
+    timeout: float = 5.0,
+) -> tuple[int, Any]:
+    """Call the demo app's JSON API with urllib (no browser involved)."""
+    url = base_url.rstrip("/") + path
+    data = None if payload is None else json.dumps(payload).encode("utf-8")
+    request = urllib.request.Request(
+        url,
+        data=data,
+        method=method,
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        body = response.read().decode("utf-8")
+        return response.status, json.loads(body) if body else None
+
+
+class ReviewResponder:
+    """Background thread that answers pending reviews through the JSON API.
+
+    ``decide(review)`` returns a decision payload for
+    ``POST /api/reviews/<id>/decision``, or ``None`` to leave that review pending.
+    With no callback, every pending review is approved by "Reviewer".
+    """
+
+    def __init__(
+        self,
+        base_url: str,
+        decide: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
+        *,
+        interval: float = 0.03,
+        request_timeout: float = 5.0,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.decide = decide
+        self.interval = max(0.005, float(interval))
+        self.request_timeout = float(request_timeout)
+        self.seen: list[dict[str, Any]] = []
+        self.decisions: list[dict[str, Any]] = []
+        self.errors: list[str] = []
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+        self._seen_ids: set[str] = set()
+        self._handled: set[str] = set()
+
+    # ------------------------------------------------------------ lifecycle
+    def start(self) -> "ReviewResponder":
+        if self._thread is not None and self._thread.is_alive():
+            return self
+        self._stop.clear()
+        self._thread = threading.Thread(
+            target=self._run, daemon=True, name="test-review-responder"
+        )
+        self._thread.start()
+        return self
+
+    def stop(self) -> None:
+        self._stop.set()
+        thread = self._thread
+        if thread is not None:
+            thread.join(timeout=self.request_timeout + 2.0)
+        self._thread = None
+
+    def __enter__(self) -> "ReviewResponder":
+        return self.start()
+
+    def __exit__(self, *exc_info: object) -> bool:
+        self.stop()
+        return False
+
+    # --------------------------------------------------------------- worker
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                _status, data = api_json(
+                    self.base_url,
+                    "GET",
+                    "/api/reviews?status=pending",
+                    timeout=self.request_timeout,
+                )
+                pending = data.get("reviews", []) if isinstance(data, dict) else []
+            except Exception as exc:  # server may still be starting / shutting down
+                with self._lock:
+                    self.errors.append(f"poll: {exc}")
+                self._stop.wait(self.interval * 2)
+                continue
+
+            for review in pending:
+                if self._stop.is_set():
+                    break
+                review_id = str(review.get("id") or "")
+                with self._lock:
+                    if review_id in self._handled:
+                        continue
+                    if review_id not in self._seen_ids:
+                        self._seen_ids.add(review_id)
+                        self.seen.append(review)
+                try:
+                    if self.decide is None:
+                        decision: dict[str, Any] | None = {
+                            "decision": "approved",
+                            "reviewer": "Reviewer",
+                        }
+                    else:
+                        decision = self.decide(review)
+                except Exception as exc:
+                    with self._lock:
+                        self.errors.append(f"decide {review_id}: {exc}")
+                    continue
+                if decision is None:
+                    continue
+                try:
+                    _status, decided = api_json(
+                        self.base_url,
+                        "POST",
+                        f"/api/reviews/{review_id}/decision",
+                        decision,
+                        timeout=self.request_timeout,
+                    )
+                except urllib.error.HTTPError as exc:
+                    with self._lock:
+                        self.errors.append(f"post {review_id}: HTTP {exc.code}")
+                    exc.close()
+                    continue
+                except Exception as exc:
+                    with self._lock:
+                        self.errors.append(f"post {review_id}: {exc}")
+                    continue
+                with self._lock:
+                    self.decisions.append(decided)
+                    self._handled.add(review_id)
+            self._stop.wait(self.interval)
 
 
 # ------------------------------------------------------------- form builders
