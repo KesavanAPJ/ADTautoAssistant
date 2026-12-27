@@ -1007,6 +1007,51 @@ def test_discharge_accepts_exact_minimum_lengths_and_records_everything(store):
     }
 
 
+def test_text_fields_normalize_crlf_and_cr_line_endings(store):
+    patient = in_care_patient(store)
+    reg = patient.registration_number
+    handoff = (
+        "SITUATION: Needs ICU monitoring.\r\n"
+        "ASSESSMENT: Rising oxygen needs.\r"
+        "RECOMMENDATION: Monitor hourly."
+    )
+    transferred = store.transfer(reg, transfer_form(handoff_note=handoff))
+    assert transferred.transfers[-1]["handoff_note"] == (
+        "SITUATION: Needs ICU monitoring.\n"
+        "ASSESSMENT: Rising oxygen needs.\n"
+        "RECOMMENDATION: Monitor hourly."
+    )
+
+    summary = (
+        "Admitted with community-acquired pneumonia.\r\n"
+        "Improved on intravenous antibiotics.\r"
+        "Discharged home in stable condition."
+    )
+    follow_up = "Respiratory clinic in 1 week.\r\nCall if breathing worsens."
+    education = "Finish all antibiotics.\rTake the full course.\rReturn if breathless."
+    discharged = store.discharge(
+        reg,
+        discharge_form(
+            summary=summary,
+            follow_up=follow_up,
+            education_note=education,
+            documentation_source="ai_assisted",
+        ),
+    )
+    stored = discharged.discharge
+    assert stored["summary"] == (
+        "Admitted with community-acquired pneumonia.\n"
+        "Improved on intravenous antibiotics.\n"
+        "Discharged home in stable condition."
+    )
+    assert stored["follow_up"] == "Respiratory clinic in 1 week.\nCall if breathing worsens."
+    assert stored["education_note"] == (
+        "Finish all antibiotics.\nTake the full course.\nReturn if breathless."
+    )
+    assert "\r" not in stored["summary"] + stored["follow_up"] + stored["education_note"]
+    assert stored["documentation_source"] == "ai_assisted"
+
+
 @pytest.mark.parametrize(
     ("provided", "stored"),
     [("manual", "manual"), ("ai_assisted", "ai_assisted"), ("robot", "manual"), ("", "manual")],
@@ -1470,6 +1515,25 @@ def test_decide_draft_review_supports_edit_unchanged_and_rejected(store):
     assert decided["final_text"] == "" and decided["edited"] is False
     assert decided["note"] == "Unsafe"
     assert decided["draft_text"] == original
+
+
+def test_review_draft_text_and_edits_normalize_newlines(store):
+    draft = store.request_review(**draft_review_payload(draft_text="Line 1\r\nLine 2\r\n"))
+    assert draft["draft_text"] == "Line 1\nLine 2\n"
+
+    unchanged = store.decide_review(
+        draft["id"], decision="approved", edited_text="Line 1\r\nLine 2\r\n"
+    )
+    assert unchanged["edited"] is False
+    assert unchanged["final_text"] == "Line 1\nLine 2"
+
+    second = store.request_review(**draft_review_payload(draft_text="Line 1\nLine 2\n"))
+    edited = store.decide_review(
+        second["id"], decision="approved", edited_text="Line 1\r\nLine 2 edited\r\n"
+    )
+    assert edited["edited"] is True
+    assert edited["final_text"] == "Line 1\nLine 2 edited"
+    assert "\r" not in edited["final_text"]
 
 
 def test_decide_review_validates_inputs_and_keeps_pending_state(store):

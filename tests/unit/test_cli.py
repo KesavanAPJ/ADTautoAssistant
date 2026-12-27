@@ -44,6 +44,8 @@ def clean_env(monkeypatch):
         "ADT_REVIEWER",
     ):
         monkeypatch.delenv(name, raising=False)
+    # Keep unit tests hermetic when a developer has a local .env file.
+    monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "1")
     return monkeypatch
 
 

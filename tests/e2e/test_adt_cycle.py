@@ -568,6 +568,64 @@ def test_gemini_docs_drive_ai_assisted_discharge(live_server, scenarios, page):
     assert "Documentation: AI-assisted draft, reviewed" in page.locator("main").inner_text()
 
 
+MULTILINE_HANDOFF_TEXT = (
+    "SITUATION: John Doe in GW-2 needs ICU transfer for closer monitoring.\n"
+    "BACKGROUND: Pneumonia with rising oxygen needs.\n"
+    "ASSESSMENT: Right lower lobe consolidation on chest X-ray.\n"
+    "RECOMMENDATION: Continue antibiotics and monitor SpO2 hourly."
+)
+MULTILINE_SUMMARY_TEXT = (
+    "Discharge summary: John Doe was admitted with community-acquired pneumonia.\n"
+    "Hospital course: intravenous antibiotics and ICU monitoring with steady improvement.\n"
+    "Disposition: discharged home in stable condition.\n"
+    "Follow-up: respiratory clinic in one week."
+)
+MULTILINE_EDUCATION_TEXT = (
+    "Finish all your antibiotics.\n"
+    "Use your incentive spirometer as instructed.\n"
+    "Return if you become breathless or your fever returns."
+)
+
+
+def multiline_doc_reply(prompt: str, _kwargs: dict) -> str | None:
+    if prompt.startswith("Document type: transfer handoff note\n"):
+        return MULTILINE_HANDOFF_TEXT
+    if prompt.startswith("Document type: discharge summary\n"):
+        return MULTILINE_SUMMARY_TEXT
+    if prompt.startswith("Document type: patient education note\n"):
+        return MULTILINE_EDUCATION_TEXT
+    return None
+
+
+def test_gemini_multiline_drafts_discharge_ai_assisted(live_server, scenarios, page):
+    fake = FakeLLM(reply=multiline_doc_reply)
+    runner = AdtRunner(page, live_server.base_url, fake, timeout_ms=6000)
+
+    result = runner.run_scenario(scenarios["john-doe"])
+
+    assert len(fake.calls) == 3
+    assert [draft["name"] for draft in result.drafts] == ["handoff_note", "summary", "education_note"]
+    assert all(draft["source"] == "gemini" for draft in result.drafts)
+    assert [draft["text"] for draft in result.drafts] == [
+        MULTILINE_HANDOFF_TEXT,
+        MULTILINE_SUMMARY_TEXT,
+        MULTILINE_EDUCATION_TEXT,
+    ]
+    rec = result.record
+    assert rec["status"] == "discharged"
+    assert rec["transfers"][-1]["handoff_note"] == MULTILINE_HANDOFF_TEXT
+    assert rec["discharge"]["summary"] == MULTILINE_SUMMARY_TEXT
+    assert rec["discharge"]["education_note"] == MULTILINE_EDUCATION_TEXT
+    stored_text = (
+        rec["transfers"][-1]["handoff_note"]
+        + rec["discharge"]["summary"]
+        + rec["discharge"]["education_note"]
+    )
+    assert "\r" not in stored_text
+    assert rec["discharge"]["documentation_source"] == "ai_assisted"
+    assert "Documentation: AI-assisted draft, reviewed" in page.locator("main").inner_text()
+
+
 def test_invalid_gemini_docs_fall_back_to_templates(live_server, scenarios, page):
     fake = FakeLLM(reply="too short")
     runner = AdtRunner(page, live_server.base_url, fake, timeout_ms=6000)

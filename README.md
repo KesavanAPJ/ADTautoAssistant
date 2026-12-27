@@ -41,7 +41,7 @@ Human-in-the-loop review is optional: with `--hitl` (or `ADT_HITL=1`) the automa
 - **Deterministic hospital rules**: every clinical, bed, vital-sign, and discharge rule lives in `adt/server/store.py`; neither Gemini nor the runner makes these decisions.
 - **Optional human review (HITL)**: `--hitl` / `--no-hitl`, `--hitl-timeout`, and `ADT_HITL*` / `ADT_REVIEWER` make the runner pause before every stage submission and every generated draft until a reviewer approves, edits, or rejects it on `/review` (or through the review JSON API). Rejections and timeouts stop before that step is submitted, and approved runs still go through the same `store.py` rules.
 - **CLI launcher** (`python -m adt ...`): starts or reuses the demo hospital, opens Chromium, runs the plan/scenario, prints a summary, and cleans up.
-- **Offline test suite**: 648 tests (unit + real-browser end-to-end + CLI subprocess end-to-end) that never call Gemini and clean up screenshots they create.
+- **Offline test suite**: 651 tests (unit + real-browser end-to-end + CLI subprocess end-to-end) that never call Gemini and clean up screenshots they create.
 
 > **Demo timing:** a full cycle runs in seconds because the scenario already contains every stage's data. Real ADT unfolds over hours or days across different people and systems — see [8.6 Demo timing vs real-world ADT](#86-demo-timing-vs-real-world-adt).
 
@@ -492,7 +492,7 @@ With HITL enabled, each row's submit click is preceded by a **stage review** (`_
 - Fills `temperature_c`, `heart_rate`, `respiratory_rate`, `bp_systolic`, `bp_diastolic`, `spo2`, `history`, `exam`, `home_medications`.
 - Numeric formatting uses `g` style for floats (e.g. `37.2`, `38.2`), plain integers for integers; blanks become empty strings so the server reports a missing-field error.
 - Error banner → `RunnerError("Assessment rejected: <banner text>")`.
-- Verification compares the stored values with numeric tolerance and trimmed string equality.
+- Verification compares the stored values with numeric tolerance and trimmed string equality, treating `\r\n` / `\r` line endings as `\n`. Stored text fields likewise normalize line endings to `\n`, so multi-line browser textareas and Gemini drafts round-trip without CRLF mismatches.
 
 **Care round (`record_care`)**
 - Fills `note`, `orders`, `medications_administered`, `diagnostics`; submits; error banner → `RunnerError("Care round rejected: <banner text>")`.
@@ -693,6 +693,8 @@ The store starts with 12 beds across three departments:
 
 Status lifecycle: `admitted` → `assessed` (first assessment only) → `in_care` (after any care round; later reassessments keep `in_care`) → `discharged`. Transfers do not change status. Discharged patients are locked out of assessment, care, transfer, and discharge submissions; the chart becomes read-only and the bed is released.
 
+Stored text fields normalize browser/Windows line endings (`\r\n` and `\r` → `\n`) before length checks and storage. Review `draft_text`, field preview values, and approved `edited_text` are normalized the same way, so a textarea approval with unchanged line breaks is not flagged as an edit.
+
 Registration numbers are `REG-<current year>-<seq:04d>` using a global sequence; if MRN is blank on admission the server assigns `MRN-9<seq:05d>`.
 
 ### Admission
@@ -874,17 +876,17 @@ $env:PYTHONIOENCODING = 'utf-8'
 .\.venv\Scripts\python.exe -m pytest
 ```
 
-At the time of writing the full suite is **648 tests** and takes roughly **140 seconds** on a typical machine (browser/subprocess tests dominate):
+At the time of writing the full suite is **651 tests** and takes roughly **145 seconds** on a typical machine (browser/subprocess tests dominate):
 
-- **612 unit tests** (`tests\unit\`) — fast, no browser:
+- **614 unit tests** (`tests\unit\`) — fast, no browser:
   - `test_gemini.py`: env parsing, defaults, placeholder-key rejection, offline values, timeout/error/empty handling, `generate()` behavior.
   - `test_planner.py`: offline keyword/scenario/reference/override parsing, coercion, notes, Gemini valid/normalized/fenced/defaults/invalid/empty/error responses, fallbacks.
   - `test_drafter.py`: template fact-only content for both scenarios, length bounds and padding/truncation, Gemini payload and validation, fallback behavior.
   - `test_locator.py`: candidate handling, prompt content, strict JSON index validation, failure paths.
-  - `test_server.py`: Flask routes, store transitions and rule boundaries, audit trail, API, escaping, banners, post-discharge lockout; review queue lifecycle, validation, edit/reject semantics, concurrency, `/review` page/form rendering and redirects, error banners with status codes, and the review JSON API.
+  - `test_server.py`: Flask routes, store transitions and rule boundaries, audit trail, API, escaping, banners, post-discharge lockout; CRLF/CR text normalization on stored fields and review drafts/edits; review queue lifecycle, validation, edit/reject semantics, concurrency, `/review` page/form rendering and redirects, error banners with status codes, and the review JSON API.
   - `test_cli.py`: parser defaults, exit codes, env handling, server resolution/reuse/ephemeral ports, plan/result printing, screenshot naming, `--slow` / `ADT_SLOW_SECONDS` pacing defaults, precedence and validation; `--hitl`/`--no-hitl`/`--hitl-timeout` parsing, HITL env precedence and validation, reviewer URL encoding, and `Reviews` summary output.
   - `test_runner.py`: `CycleResult` (including `reviews`), validation errors for unknown stages/workflows/scenarios/missing references, pacing delay propagation, HITL defaults, timeout validation, and zero-timeout (indefinite) support.
-- **23 browser end-to-end tests** (`tests\e2e\test_adt_cycle.py`): full offline John Doe cycle; partial Priya run; staged admit → assess → care → transfer → discharge plans on one chart; server-rule rejections reached through the runner (billing/clinical flags, consent, missing assessment, unknown patient references); fake-Gemini planner driving a full cycle; fake-Gemini drafts (`ai_assisted`) and invalid drafts falling back to templates (`manual`); selector healing for click/fill/select/check and its offline/invalid/no-candidate failure modes; runner surfacing heals and failing cleanly offline; configured action pacing (sleeps only when `delay_ms` > 0). HITL coverage: an offline full cycle pausing at all 8 stage/draft gates with approved notes and edited drafts, `/review` forms approving/editing/rejecting, `/review` polling for new requests, stage rejection, draft rejection before the transfer form is submitted, and review timeout without a late submit.
+- **24 browser end-to-end tests** (`tests\e2e\test_adt_cycle.py`): full offline John Doe cycle; partial Priya run; staged admit → assess → care → transfer → discharge plans on one chart; server-rule rejections reached through the runner (billing/clinical flags, consent, missing assessment, unknown patient references); fake-Gemini planner driving a full cycle; fake-Gemini drafts (`ai_assisted`), multi-line Gemini drafts preserving `\n` line breaks through the browser and discharging as `ai_assisted`, and invalid drafts falling back to templates (`manual`); selector healing for click/fill/select/check and its offline/invalid/no-candidate failure modes; runner surfacing heals and failing cleanly offline; configured action pacing (sleeps only when `delay_ms` > 0). HITL coverage: an offline full cycle pausing at all 8 stage/draft gates with approved notes and edited drafts, `/review` forms approving/editing/rejecting, `/review` polling for new requests, stage rejection, draft rejection before the transfer form is submitted, and review timeout without a late submit.
 - **13 CLI subprocess end-to-end tests** (`tests\e2e\test_cli_e2e.py`): `list` / key configuration, usage errors and help, early failures before any browser launch, `demo --through assess --screenshot` (verifies the PNG and removes it), `ask` plan-before-run output, rejected discharge exit code 1 and owned-server shutdown, and the cross-process `serve` + reuse + multi-step workflow including closing the server. HITL coverage: `demo --hitl` with live review API decisions, edits, and notes producing the `Reviews (8)` summary and edited final chart; env-enabled HITL rejection exiting 1 before admission; review timeout exiting 1 and closing the owned server; invalid HITL env/flag configuration failing before server or browser; and `--no-hitl` overriding an invalid `ADT_HITL`.
 
 Useful subsets / selection (standard pytest; there is no custom scenario option):
@@ -909,7 +911,7 @@ Useful subsets / selection (standard pytest; there is no custom scenario option)
 
 Notes:
 
-- Tests clear Gemini/ADT environment variables for subprocesses (including `ADT_HITL`, `ADT_HITL_TIMEOUT_S`, and `ADT_REVIEWER`) and never need a `.env` or API key. HITL tests use `ReviewResponder` and `api_json` from `tests/support.py` to answer review requests over the live HTTP API; browser tests also click the actual `/review` page forms.
+- Tests clear Gemini/ADT environment variables for subprocesses (including `ADT_HITL`, `ADT_HITL_TIMEOUT_S`, and `ADT_REVIEWER`), set `PYTHON_DOTENV_DISABLED=1` so any local `.env` is ignored, and never need a `.env` or API key. HITL tests use `ReviewResponder` and `api_json` from `tests/support.py` to answer review requests over the live HTTP API; browser tests also click the actual `/review` page forms.
 - `tests\e2e\conftest.py` provides a session-scoped Chromium `browser` and a function-scoped `page` (1366×950) on pytest's main thread.
 - Browser runs in `tests\e2e\test_cli_e2e.py` happen in subprocesses, and screenshot files created by the tests are deleted afterwards.
 - The existing `screenshots\` PNGs from earlier manual demos are not part of the test suite and are gitignored.

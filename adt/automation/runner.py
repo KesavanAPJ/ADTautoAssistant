@@ -94,6 +94,11 @@ def _preview(value: Any) -> Any:
     return value
 
 
+def _normalize_newlines(value: Any) -> str:
+    """Treat browser CRLF/LF variants as the same line breaks during checks."""
+    return ("" if value is None else str(value)).replace("\r\n", "\n").replace("\r", "\n")
+
+
 def _same_value(actual: Any, expected: Any) -> bool:
     if isinstance(expected, bool):
         return actual is expected
@@ -102,8 +107,8 @@ def _same_value(actual: Any, expected: Any) -> bool:
             return abs(float(actual) - float(expected)) < 1e-9
         except (TypeError, ValueError):
             return False
-    left = "" if actual is None else str(actual).strip()
-    right = "" if expected is None else str(expected).strip()
+    left = _normalize_newlines(actual).strip()
+    right = _normalize_newlines(expected).strip()
     return left == right
 
 

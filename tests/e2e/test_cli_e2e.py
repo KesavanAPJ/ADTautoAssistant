@@ -36,6 +36,7 @@ ENV_VARS_TO_CLEAR = (
     "ADT_HITL",
     "ADT_HITL_TIMEOUT_S",
     "ADT_REVIEWER",
+    "PYTHON_DOTENV_DISABLED",
 )
 
 
@@ -44,6 +45,8 @@ def clean_env(**extra: str) -> dict[str, str]:
     for name in ENV_VARS_TO_CLEAR:
         env.pop(name, None)
     env["PYTHONIOENCODING"] = "utf-8"
+    # Keep CLI subprocess tests hermetic when a developer has a local .env file.
+    env["PYTHON_DOTENV_DISABLED"] = "1"
     env.update(extra)
     return env
 

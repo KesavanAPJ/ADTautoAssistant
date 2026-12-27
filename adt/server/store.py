@@ -25,6 +25,11 @@ VITAL_RULES: dict[str, tuple[str, tuple[float, float], bool]] = {
 }
 
 
+def _normalize_newlines(value: str) -> str:
+    """Canonicalise browser/Windows line endings so stored text uses \\n."""
+    return value.replace("\r\n", "\n").replace("\r", "\n")
+
+
 def _text(
     data: dict[str, Any],
     key: str,
@@ -34,7 +39,7 @@ def _text(
     max_len: int = 4000,
 ) -> str:
     raw = data.get(key)
-    value = "" if raw is None else str(raw).strip()
+    value = _normalize_newlines("" if raw is None else str(raw)).strip()
     if len(value) < min_len:
         if min_len <= 1:
             raise AdtError(f"{label} is required.")
@@ -402,7 +407,7 @@ class Store:
         draft_source_text = str(draft_source or "").strip()
         if len(draft_source_text) > 40:
             raise AdtError("Review draft source is too long (max 40 characters).", 400)
-        draft_text_value = "" if draft_text is None else str(draft_text)
+        draft_text_value = _normalize_newlines("" if draft_text is None else str(draft_text))
         if kind_text == "draft" and not draft_text_value.strip():
             raise AdtError("Review draft text is required for draft reviews.", 400)
         if len(draft_text_value) > 12000:
@@ -424,7 +429,7 @@ class Store:
                         "Review fields must be a mapping or a list of {label, value} objects.", 400
                     )
                 label = str(item.get("label") or "").strip()
-                value = "" if item.get("value") is None else str(item.get("value"))
+                value = _normalize_newlines("" if item.get("value") is None else str(item.get("value")))
                 if not label:
                     raise AdtError("Review field labels cannot be blank.", 400)
                 if len(label) > 120:
@@ -516,7 +521,7 @@ class Store:
             edited = False
             if verdict == "approved" and review["kind"] == "draft":
                 if edited_text is not None:
-                    candidate = edited_text.strip()
+                    candidate = _normalize_newlines(edited_text).strip()
                     if not candidate:
                         raise AdtError("Approved draft text cannot be empty.", 400)
                     final_text = candidate
