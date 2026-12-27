@@ -1,4 +1,4 @@
-"""Command-line launcher for the WardFlow ADT automation.
+"""Command-line launcher for ADT AutoAssistant.
 
 The launcher is the stage manager: it reads the command, starts (or reuses) the
 Flask demo hospital, prepares the Gemini client and plan, opens Chromium, hands
@@ -633,7 +633,7 @@ def _add_browser_flags(parser: argparse.ArgumentParser) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="adt",
-        description="WardFlow ADT automation — drive the demo hospital in a real browser, step by step.",
+        description="ADT AutoAssistant — drive the WardFlow demo hospital in a real browser, step by step.",
         epilog=(
             "Examples:\n"
             "  python -m adt list\n"

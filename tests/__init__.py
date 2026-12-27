@@ -1,1 +1,1 @@
-"""Pytest suite for the WardFlow ADT automation."""
+"""Pytest suite for ADT AutoAssistant."""

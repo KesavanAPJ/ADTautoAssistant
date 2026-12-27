@@ -1,6 +1,6 @@
-# WardFlow ADT Automation
+# ADT AutoAssistant
 
-Browser automation for a hospital **ADT** workflow — **A**dmission → **A**ssessment → **C**are → **T**ransfer → **D**ischarge — built with **Python 3.11**, **Playwright (sync API)**, a bundled **Flask** demo hospital, an optional thin **Google Gemini** wrapper (`google-genai`), and **pytest**.
+**ADT AutoAssistant** is browser automation for a hospital **ADT** workflow — **A**dmission → **A**ssessment → **C**are → **T**ransfer → **D**ischarge — built with **Python 3.11**, **Playwright (sync API)**, a bundled **Flask** demo hospital, an optional thin **Google Gemini** wrapper (`google-genai`), and **pytest**.
 
 The automation drives the demo hospital like a person would: it opens real pages in Chromium, fills and submits the forms, reads the red/green/amber banners, and then verifies every step against the server's JSON API. Gemini is optional and strictly assistive — if it is unavailable, slow, or returns something invalid, everything falls back to deterministic parsers and templates.
 
